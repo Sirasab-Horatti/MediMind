@@ -469,12 +469,23 @@ class TestDosageSafety:
             db.add(MedicineConditionLink(medicine_id=pk, condition_id=condition.id))
             db.commit()
 
-        response = client.get(
-            "/clinical/health-guidance/medicines", headers=auth_headers)
-        item = _find(response.json()["medicines"], f"MED-FORCED-{suffix}")
-        assert item is not None
-        assert item["dosage_information"] is None
-        assert "no dose" in item["dosage_note"].lower()
+        try:
+            response = client.get(
+                "/clinical/health-guidance/medicines", headers=auth_headers)
+            item = _find(response.json()["medicines"], f"MED-FORCED-{suffix}")
+            assert item is not None
+            assert item["dosage_information"] is None
+            assert "no dose" in item["dosage_note"].lower()
+        finally:
+            # A leaked APPROVED entry would appear in later assessments.
+            from backend.database.tables import MedicineConditionLink
+
+            with _db() as db:
+                db.query(MedicineConditionLink).filter(
+                    MedicineConditionLink.medicine_id == pk).delete()
+                db.query(MedicineEntry).filter(
+                    MedicineEntry.id == pk).delete()
+                db.commit()
 
     def test_no_seeded_medicine_contains_a_dose(self):
         from backend.database.tables import MedicineEntry
@@ -773,24 +784,37 @@ class TestAdminReview93:
             f"/admin/medicines/{row['pk']}/history",
             headers=auth_headers).status_code == 403
 
-    def test_admin_can_review_and_history_is_append_only(
-            self, client, admin_headers, admin_account):
+    def test_approval_requires_verified_clinician_and_history_is_append_only(
+            self, client, admin_headers, admin_account, doctor_account,
+            doctor_headers):
         _force_status("MED-SALINE-NASAL", "PENDING_CLINICAL_REVIEW")
         row = _medicine("MED-SALINE-NASAL")
+
+        # 9.4: administrator permissions are not clinical authority.
+        denied = client.post(
+            f"/admin/medicines/{row['pk']}/review",
+            json={"decision": "APPROVED", "comments": "Admin attempt."},
+            headers=admin_headers,
+        )
+        assert denied.status_code == 403
+        assert "administrator permissions" in denied.json()["detail"].lower()
+
         response = client.post(
             f"/admin/medicines/{row['pk']}/review",
             json={"decision": "APPROVED", "comments": "Sources checked."},
-            headers=admin_headers,
+            headers=doctor_headers,
         )
         assert response.status_code == 200, response.text
+        assert response.json()["clinical_reviewer_verified"] is True
         history = client.get(
             f"/admin/medicines/{row['pk']}/history", headers=admin_headers)
         assert history.status_code == 200
         body = history.json()
         assert body["current_status"] == "APPROVED"
         assert body["count"] >= 1
-        assert body["reviews"][0]["reviewer_id"] == admin_account["id"]
+        assert body["reviews"][0]["reviewer_id"] == doctor_account["id"]
 
+        # Safety withdrawal remains an administrative action.
         retired = client.post(
             f"/admin/medicines/{row['pk']}/review",
             json={"decision": "RETIRED", "comments": "Superseded for test."},

@@ -234,6 +234,9 @@ MISSPELLINGS: dict[str, str] = {
 # produce too many false positives to be safe in a clinical context.
 _FUZZY_MIN_CHARS = 6
 _FUZZY_RATIO = 0.87
+# Multi-word fuzzy correction must also match on the first word, so a qualifier
+# cannot be introduced or swapped ("fever headache" -> "severe headache").
+_FUZZY_FIRST_WORD_RATIO = 0.8
 
 
 def _alias_index(extra_aliases: dict[str, str] | None) -> dict[str, str]:
@@ -288,6 +291,17 @@ def _fuzzy_matches(text: str, vocabulary: list[str]) -> list[dict]:
             if len(phrase) < _FUZZY_MIN_CHARS:
                 continue
             for candidate in candidates:
+                # Multi-word fuzzy repairs must not silently change a clinical
+                # qualifier. "fever headache" is 90% similar to "severe
+                # headache", but correcting it to "severe headache" would
+                # invent a severity the patient never reported (and can then
+                # trigger an emergency rule). Require the first word to match
+                # closely for multi-word concepts.
+                if size > 1:
+                    first_ratio = SequenceMatcher(
+                        None, words[start], candidate.split()[0]).ratio()
+                    if first_ratio < _FUZZY_FIRST_WORD_RATIO:
+                        continue
                 if len(candidate) < _FUZZY_MIN_CHARS:
                     continue
                 ratio = SequenceMatcher(None, phrase, candidate).ratio()
@@ -369,10 +383,16 @@ def normalize_symptoms(
             })
             break
 
-    # 4. Conservative fuzzy correction for remaining typos.
+    # 4. Conservative fuzzy correction for remaining typos only. A phrase that
+    # already matched an exact concept or a curated variant is never re-read as
+    # a different concept: "tiredness" maps to fatigue and must not also become
+    # "redness" just because the two words are 87.5% similar.
     existing_positions = {(m["canonical"], m["matched_text"]) for m in matches}
+    already_matched_text = {m["matched_text"] for m in matches}
     for item in _fuzzy_matches(working, vocabulary):
         if (item["canonical"], item["matched_text"]) in existing_positions:
+            continue
+        if item["matched_text"] in already_matched_text:
             continue
         matches.append(item)
 

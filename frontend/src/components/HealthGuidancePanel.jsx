@@ -359,6 +359,22 @@ export default function HealthGuidancePanel({
               <p className="small muted" style={{ margin: '4px 0 0' }}>
                 {data.personalization.summary}
               </p>
+              {data.personalization.patient_context?.reused?.length > 0 && (
+                <p className="small muted" style={{ margin: '6px 0 0' }}>
+                  Reused from your saved profile (not asked again):{' '}
+                  {data.personalization.patient_context.reused
+                    .map((field) => field.replaceAll('_', ' '))
+                    .join(', ')}.
+                </p>
+              )}
+              {data.personalization.patient_context?.missing?.length > 0 && (
+                <p className="small muted" style={{ margin: '4px 0 0' }}>
+                  Not on file, so not assumed:{' '}
+                  {data.personalization.patient_context.missing
+                    .map((field) => field.replaceAll('_', ' '))
+                    .join(', ')}. Add it in your profile for more complete guidance.
+                </p>
+              )}
               {(data.personalized_advice || []).length > 0 ? (
                 <ul className="small" style={{ margin: '8px 0 0', paddingLeft: 18 }}>
                   {data.personalized_advice.map((item, index) => (

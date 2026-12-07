@@ -63,6 +63,7 @@ const DOCTOR_NAV = [
   { to: '/doctor', label: 'Doctor Dashboard', icon: IconDashboard, end: true },
   { to: '/doctor/patients', label: 'Patients', icon: IconUsers },
   { to: '/doctor/medical-reports', label: 'Medical Reports', icon: IconFileText },
+  { to: '/doctor/clinical-review', label: 'Clinical Review', icon: IconBrain },
   { to: '/alerts', label: 'Alerts', icon: IconBell },
   { to: '/health-timeline', label: 'Health Timeline', icon: IconCalendar },
   { to: '/reports', label: 'Reports', icon: IconFileText },
@@ -84,6 +85,7 @@ const ADMIN_NAV = [
   { to: '/admin/report-analytics', label: 'Report Analytics', icon: IconFileText },
   { to: '/admin/medical-knowledge', label: 'Medical Knowledge', icon: IconFileText },
   { to: '/admin/clinical-knowledge', label: 'Clinical Knowledge', icon: IconBrain },
+  { to: '/doctor/clinical-review', label: 'Clinical Review', icon: IconBrain },
   { to: '/admin/data-quality', label: 'Data Quality', icon: IconActivity },
   { to: '/admin/ai-health', label: 'AI Health', icon: IconBot },
   { to: '/transparency', label: 'AI Transparency', icon: IconInfo },
@@ -134,6 +136,28 @@ const PAGE_META = {
   '/admin/voice-analytics': { title: 'Voice Analytics', crumb: 'Administration / Voice' },
   '/admin/report-analytics': { title: 'Medical Report Analytics', crumb: 'Administration / Reports' },
   '/admin/clinical-knowledge': { title: 'Clinical Knowledge Center', crumb: 'Administration / Clinical Knowledge' },
+  '/doctor/clinical-review': { title: 'Clinical Review', crumb: 'Clinical / Evidence Review' },
+  '/cardiac/knowledge': { title: 'Cardiac Knowledge', crumb: 'My Health / Cardiac' },
+  '/clinical-history': { title: 'Clinical History', crumb: 'My Health / Clinical Data' },
+  '/admin/data-quality': { title: 'Data Quality', crumb: 'Administration / Quality' },
+  '/admin/ai-health': { title: 'AI System Health', crumb: 'Administration / AI' },
+  '/admin/medical-knowledge': { title: 'Medical Knowledge Sources', crumb: 'Administration / Knowledge' },
+}
+
+// Detail pages are dynamic (:id), so they cannot live in the exact-match map.
+function pageMetaFor(pathname) {
+  if (PAGE_META[pathname]) return PAGE_META[pathname]
+  if (pathname.startsWith('/reports/')) {
+    return { title: 'Report Details', crumb: 'Reports / Detail' }
+  }
+  if (pathname.startsWith('/medical-reports/')) {
+    return { title: 'Medical Report', crumb: 'My Health / Report' }
+  }
+  if (pathname.startsWith('/doctor/patients/')) {
+    return { title: 'Patient Chart', crumb: 'Clinical / Patient' }
+  }
+  // Unknown route: name the workspace, never a misleading "Report Details".
+  return { title: 'MediMind', crumb: 'Workspace' }
 }
 
 function initialsOf(name) {
@@ -161,10 +185,7 @@ export default function AppLayout({ children }) {
     setDrawerOpen(false)
   }, [location.pathname])
 
-  const meta = PAGE_META[location.pathname] || {
-    title: 'Report Details',
-    crumb: 'Reports / Detail',
-  }
+  const meta = pageMetaFor(location.pathname)
   const isDetail = !PAGE_META[location.pathname]
 
   return (

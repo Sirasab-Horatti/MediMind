@@ -184,7 +184,7 @@ class TestDifferentialAPI:
         body = response.json()
         assert body["not_a_diagnosis"] is True
         assert body["ml_prediction_unchanged"] is True
-        assert body["engine_version"] == "clinical-intelligence-9.1"
+        assert body["engine_version"] == "clinical-intelligence-13.8"
         assert body["limitations"]
         assert body["recognized_symptoms"]["canonical"]
         assert body["possible_conditions"]

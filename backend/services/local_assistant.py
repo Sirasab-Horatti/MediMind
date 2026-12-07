@@ -161,13 +161,17 @@ def _assessment_reply(state, collected: list[str]) -> dict:
     if state.emergency_warning:
         reply = state.emergency_warning
     elif state.predicted_condition:
-        pct = f"{state.confidence * 100:.1f}%" if state.confidence else "unavailable"
+        # MediMind 12.0: the model's top class is never named here. Whether a
+        # condition may be named at all is decided by the assessment gate in
+        # the route, over structured evidence only.
         reply = (
-            f"Assessment complete. Based on the symptoms you described "
-            f"({', '.join(state.extracted_symptoms)}), the model suggests "
-            f"{state.predicted_condition} as a possible condition "
-            f"(model confidence: {pct}). This is a preliminary AI-generated "
-            f"assessment, not a diagnosis - please consult a doctor."
+            "Assessment complete. Based on the symptoms you described "
+            f"({', '.join(state.extracted_symptoms)}), I have prepared a "
+            "structured preliminary assessment. The model's top statistical "
+            "match is not a diagnosis and is not shown as one; naming a "
+            "possible condition depends on how much specific evidence is "
+            "available. This is a preliminary assessment, not a diagnosis - "
+            "please consult a doctor."
         )
     else:
         reply = (

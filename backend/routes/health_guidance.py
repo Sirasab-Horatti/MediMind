@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 from backend.database.connection import get_db
 from backend.database.tables import (
     MEDICINE_REVIEW_DECISIONS,
+    ROLE_DOCTOR,
     MEDICINE_STATUS_APPROVED,
     MEDICINE_STATUS_DRAFT,
     MEDICINE_STATUS_PENDING,
@@ -52,8 +53,9 @@ from backend.database.tables import (
 )
 from backend.routes.clinical import authorize_patient_access
 from backend.services import health_guidance
+from backend.services.patient_context import collect_patient_context
 from backend.utils import audit
-from backend.utils.authentication import require_doctor, require_user
+from backend.utils.authentication import require_admin, require_doctor, require_user
 
 router = APIRouter(
     prefix="/clinical/health-guidance",
@@ -125,6 +127,39 @@ class ReviewRequest(BaseModel):
     comments: str | None = Field(default=None, max_length=2000)
 
 
+class ReviewerVerificationRequest(BaseModel):
+    """Administrative verification of a doctor's clinical credential.
+
+    The admin confirms the credential record; the clinical judgement remains
+    the doctor's. This never makes an ADMIN account a clinical reviewer.
+    """
+
+    credential: str = Field(min_length=3, max_length=160)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+def _assert_clinical_reviewer(user: User) -> None:
+    """Raise 403 unless the caller may approve clinical medicine content."""
+    if user.role != ROLE_DOCTOR:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Clinical approval requires a verified clinical reviewer "
+                "account. Administrator permissions do not grant clinical "
+                "review authority."
+            ),
+        )
+    if not user.clinical_reviewer_verified:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "This doctor account has not been verified as a clinical "
+                "reviewer. Ask an administrator to verify your professional "
+                "credential before approving clinical content."
+            ),
+        )
+
+
 # ----------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------
@@ -151,22 +186,17 @@ def _age_from_dob(date_of_birth) -> int | None:
 
 
 def _patient_profile_context(db: Session, patient_id: int, user: User) -> dict:
-    """Authorized patient context; only explicitly stored fields are used."""
+    """Authorized patient context with per-field provenance (9.4).
+
+    Reuses the stored profile and active medical-history rows so the patient
+    is not asked again for information MediMind already holds. Missing
+    values stay missing and are reported by ``collect_patient_context``.
+    """
     patient = db.query(User).filter(User.id == patient_id).first()
     if patient is None:
         raise HTTPException(status_code=404, detail="Patient not found.")
     authorize_patient_access(db, patient_id, user)
-    profile = db.query(PatientProfile).filter(
-        PatientProfile.user_id == patient_id,
-        PatientProfile.deleted_at.is_(None),
-    ).first()
-    return {
-        "age": _age_from_dob(profile.date_of_birth) if profile else patient.age,
-        "sex": (profile.sex if profile and profile.sex else None) or patient.gender,
-        "allergies": _json_list(profile.allergies) if profile else None,
-        "existing_conditions": _json_list(profile.known_conditions) if profile else None,
-        "current_medications": _json_list(profile.current_medications) if profile else None,
-    }
+    return collect_patient_context(db, patient_id)
 
 
 def _merge(primary, fallback):
@@ -196,19 +226,39 @@ def assess_guidance(
     conditions = payload.existing_conditions
     medications = payload.current_medications
     context_flags = {"patient_context": False}
+    collected = None
 
-    if payload.patient_id is not None:
-        profile = _patient_profile_context(db, payload.patient_id, user)
-        context_flags["patient_context"] = True
-        age = _merge(age, profile["age"])
-        sex = _merge(sex, profile["sex"])
-        allergies = _merge(allergies, profile["allergies"])
-        conditions = _merge(conditions, profile["existing_conditions"])
-        medications = _merge(medications, profile["current_medications"])
+    # A patient's own stored context is reused automatically; nothing is
+    # asked twice. A doctor/admin must name the patient explicitly.
+    effective_patient_id = payload.patient_id
+    if effective_patient_id is None and user.is_patient:
+        effective_patient_id = user.id
+
+    if effective_patient_id is not None:
+        collected = _patient_profile_context(db, effective_patient_id, user)
+        context_flags = {
+            "patient_context": True,
+            "patient_id": effective_patient_id,
+            "self_context": payload.patient_id is None,
+            "fields": collected["fields"],
+            "reused": collected["reused"],
+            "missing": collected["missing"],
+            "previous_assessments": collected["previous_assessments"],
+        }
+        age = _merge(age, collected["context"]["age"])
+        sex = _merge(sex, collected["context"]["sex"])
+        allergies = _merge(allergies, collected["context"]["allergies"])
+        conditions = _merge(conditions, collected["context"]["existing_conditions"])
+        medications = _merge(medications, collected["context"]["current_medications"])
         audit.record_audit(
             db, action=audit.ACTION_PATIENT_CONTEXT_USED, user=user,
-            resource_type="patient_context", resource_id=payload.patient_id,
-            metadata={"used_as": "health_guidance"},
+            resource_type="patient_context", resource_id=effective_patient_id,
+            metadata={
+                "used_as": "health_guidance",
+                "self_context": payload.patient_id is None,
+                "reused_fields": collected["reused"],
+                "missing_fields": collected["missing"],
+            },
         )
 
     result = health_guidance.assess(
@@ -230,6 +280,17 @@ def assess_guidance(
         kidney_problems=payload.kidney_problems,
     )
     result["context_sources"] = context_flags
+    if collected is not None:
+        result["personalization"]["patient_context"] = {
+            "reused": collected["reused"],
+            "missing": collected["missing"],
+            "sources": {
+                name: info["source"] for name, info in collected["fields"].items()
+            },
+            "note": collected["note"],
+        }
+        result["patient_safety"]["reused_from_stored_profile"] = collected["reused"]
+        context_flags["previous_assessments"] = collected["previous_assessments"]
 
     medicine = result["medicine_guidance"]
     audit.record_audit(
@@ -698,6 +759,8 @@ def review_medicine(
                 detail="Comments are required when rejecting or retiring an entry.",
             )
     if decision == MEDICINE_STATUS_APPROVED:
+        # 9.4: only a verified DOCTOR may approve; ADMIN is not a clinician.
+        _assert_clinical_reviewer(user)
         if not entry.source_id or not entry.official_source_url:
             raise HTTPException(
                 status_code=422,
@@ -751,6 +814,7 @@ def review_medicine(
             "previous_status": previous,
             "new_status": decision,
             "comments_provided": bool(payload.comments),
+            "clinical_reviewer_verified": bool(user.clinical_reviewer_verified),
         },
     )
     db.commit()
@@ -761,8 +825,127 @@ def review_medicine(
         "new_status": decision,
         "reviewed_by": user.id,
         "reviewed_at": now.isoformat(),
-        "note": "Only APPROVED entries appear in patient-facing guidance.",
+        "clinical_reviewer_verified": bool(user.clinical_reviewer_verified),
+        "note": (
+            "Only APPROVED entries appear in patient-facing guidance. "
+            "Approval is restricted to verified clinical reviewers."
+        ),
     }
+
+
+# ----------------------------------------------------------------------
+# Clinical reviewer qualification (9.4, Phase 4)
+# ----------------------------------------------------------------------
+
+reviewer_router = APIRouter(
+    prefix="/admin/clinical-reviewers",
+    tags=["Clinical Reviewer Qualification (9.4)"],
+)
+
+
+@reviewer_router.get("")
+def list_clinical_reviewers(
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Reviewer roster for administrators (credential status only)."""
+    rows = db.query(User).filter(User.role == ROLE_DOCTOR).order_by(User.id).all()
+    return {
+        "reviewers": [
+            {
+                "id": row.id,
+                "name": row.name,
+                "email": row.email,
+                "role": row.role,
+                "clinical_credential": row.clinical_credential,
+                "verified": bool(row.clinical_reviewer_verified),
+                "verified_at": (
+                    row.clinical_reviewer_verified_at.isoformat()
+                    if row.clinical_reviewer_verified_at else None
+                ),
+                "verified_by": row.clinical_reviewer_verified_by,
+            }
+            for row in rows
+        ],
+        "policy": (
+            "Clinical medicine approval requires a DOCTOR account whose "
+            "professional credential an administrator has verified. An "
+            "ADMIN account is never a clinical reviewer by virtue of its "
+            "administrative permissions."
+        ),
+    }
+
+
+@reviewer_router.post("/{user_id}/verify")
+def verify_clinical_reviewer(
+    user_id: int,
+    payload: ReviewerVerificationRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Record that an administrator checked a doctor's credential."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if target.role != ROLE_DOCTOR:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Clinical reviewer verification applies only to DOCTOR "
+                "accounts. Administrator permissions are not clinical "
+                "qualifications."
+            ),
+        )
+    now = datetime.now(timezone.utc)
+    target.clinical_credential = payload.credential.strip()
+    target.clinical_reviewer_verified = True
+    target.clinical_reviewer_verified_at = now
+    target.clinical_reviewer_verified_by = admin.id
+    audit.record_audit(
+        db, action=audit.ACTION_CLINICAL_REVIEWER_VERIFIED, user=admin,
+        resource_type="clinical_reviewer", resource_id=target.id,
+        metadata={
+            "reviewer_id": target.id,
+            "credential_recorded": True,
+            "note_provided": bool(payload.note),
+        },
+        commit=False,
+    )
+    db.commit()
+    db.refresh(target)
+    return {
+        "id": target.id,
+        "verified": True,
+        "clinical_credential": target.clinical_credential,
+        "verified_at": now.isoformat(),
+        "verified_by": admin.id,
+        "note": (
+            "Verification records the credential check. Clinical decisions "
+            "remain the reviewer's responsibility."
+        ),
+    }
+
+
+@reviewer_router.post("/{user_id}/revoke")
+def revoke_clinical_reviewer(
+    user_id: int,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Withdraw clinical-review authority (safety control)."""
+    target = db.query(User).filter(User.id == user_id).first()
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    target.clinical_reviewer_verified = False
+    target.clinical_reviewer_verified_at = None
+    target.clinical_reviewer_verified_by = None
+    audit.record_audit(
+        db, action=audit.ACTION_CLINICAL_REVIEWER_REVOKED, user=admin,
+        resource_type="clinical_reviewer", resource_id=target.id,
+        metadata={"reviewer_id": target.id}, commit=False,
+    )
+    db.commit()
+    return {"id": target.id, "verified": False}
 
 
 @admin_router.get("/{medicine_pk}/history")

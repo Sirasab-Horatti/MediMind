@@ -229,3 +229,25 @@ Guarantees:
 * **Population statistics isolation** — WHO GHO values are stored separately
   from patient measurements and always labelled POPULATION STATISTICS;
   a test asserts they can never appear inside personal assessments.
+
+## MediMind 9.4 — clinical reviewer separation
+
+Clinical approval is a **professional** action, not an administrative one.
+
+* `User` now carries `clinical_credential`, `clinical_reviewer_verified`,
+  `clinical_reviewer_verified_at` and `clinical_reviewer_verified_by`
+  (additive migration; no existing data is changed).
+* Approving a medicine entry (`POST /admin/medicines/{id}/review` with
+  `APPROVED`) requires a `DOCTOR` account whose credential an administrator has
+  verified. An `ADMIN` account receives **403** even though it can manage every
+  other part of the platform.
+* Administrators may still `REJECT` or `RETIRE` unsafe content — withdrawal is a
+  safety action, not a clinical endorsement.
+* `GET /admin/clinical-reviewers`, `POST /admin/clinical-reviewers/{id}/verify`
+  and `POST /admin/clinical-reviewers/{id}/revoke` are admin-only and audited
+  (`clinical_reviewer_verified` / `clinical_reviewer_revoked`).
+* Health-context endpoints (`GET/PUT /profile/health-context`) only ever read or
+  write the caller's own record. Assessments by a doctor or admin must name the
+  patient and still pass the 8.0 patient-access guard.
+* Unapproved medicine entries remain invisible to patients (directory and
+  guidance options).

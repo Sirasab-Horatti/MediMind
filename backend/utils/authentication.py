@@ -21,16 +21,17 @@ from sqlalchemy.orm import Session
 
 from backend.database.connection import get_db
 from backend.database.tables import ROLE_ADMIN, ROLE_DOCTOR, DoctorAssignment, User
-from backend.utils.security import decode_access_token
+from backend.utils.security import decode_access_token, decode_access_token_verbose
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def _unauthorized(detail: str) -> HTTPException:
+    """401 with a standards-compliant challenge (RFC 6750 invalid_token)."""
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
-        headers={"WWW-Authenticate": "Bearer"},
+        headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
     )
 
 
@@ -42,9 +43,13 @@ def get_current_user(
     if credentials is None or not credentials.credentials:
         raise _unauthorized("Not authenticated. Please log in.")
 
-    payload = decode_access_token(credentials.credentials)
+    payload, token_error = decode_access_token_verbose(credentials.credentials)
     if payload is None:
-        raise _unauthorized("Session expired or invalid. Please log in again.")
+        # Tell the truth: an expired session is not the same event as a
+        # forged/corrupted token, and the client shows a different message.
+        if token_error == "expired":
+            raise _unauthorized("Your session expired. Please log in again.")
+        raise _unauthorized("Invalid authentication token. Please log in again.")
 
     try:
         user_id = int(payload["sub"])
@@ -107,6 +112,37 @@ def require_role(*allowed_roles: str):
 # Convenience wrappers (role re-read from DB inside get_current_user)
 require_admin = require_role(ROLE_ADMIN)
 require_doctor = require_role(ROLE_DOCTOR, ROLE_ADMIN)
+
+
+def require_clinical_reviewer(
+    current_user: User = Depends(require_user),
+) -> User:
+    """Only a verified DOCTOR may approve clinical medicine content.
+
+    Administrator permissions are operational, not clinical: an ADMIN
+    account is never treated as a clinical reviewer merely because it can
+    manage the platform. A clinician who also administers the platform
+    must hold a DOCTOR account with a verified credential.
+    """
+    if current_user.role != ROLE_DOCTOR:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Clinical approval requires a qualified clinical reviewer "
+                "account. Administrator permissions do not grant clinical "
+                "review authority."
+            ),
+        )
+    if not current_user.clinical_reviewer_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "This doctor account has not been verified as a clinical "
+                "reviewer. Ask an administrator to verify your professional "
+                "credential before approving clinical content."
+            ),
+        )
+    return current_user
 
 
 def get_bootstrap_admin(

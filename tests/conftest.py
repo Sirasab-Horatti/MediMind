@@ -134,7 +134,18 @@ def doctor_account(client, admin_headers):
     finally:
         settings.DOCTOR_INVITE_CODE = old_code
 
-    return {"id": reg.json()["user"]["id"], "token": reg.json()["access_token"]}
+    doctor_id = reg.json()["user"]["id"]
+    # 9.4: clinical approval requires a verified reviewer credential. The
+    # fixture verifies the doctor through the real admin endpoint so tests
+    # exercise the same qualification gate as production.
+    verified = client.post(
+        f"/admin/clinical-reviewers/{doctor_id}/verify",
+        json={"credential": f"TEST-REG-{suffix}", "note": "Test fixture credential"},
+        headers=admin_headers,
+    )
+    assert verified.status_code == 200, verified.text
+
+    return {"id": doctor_id, "token": reg.json()["access_token"]}
 
 
 @pytest.fixture(scope="session")

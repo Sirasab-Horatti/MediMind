@@ -98,7 +98,14 @@ export default function SymptomForm({ onSubmit, submitting, submitLabel = 'Run A
 
   useEffect(() => {
     const q = search.trim()
-    if (q.length < 2 || /[\u0900-\u097F\u0A00-\u0A7F\u0A80-\u0AFF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0600-\u06FF]/.test(q)) {
+    // Too short to search: clear results and never call the API. (13.3: the
+    // backend requires a non-empty query; an empty one produced a 422 that
+    // showed up as a failed request on every keystroke break.)
+    if (q.length < 2) {
+      setRemoteMatches(null)
+      return undefined
+    }
+    if (/[\u0900-\u097F\u0A00-\u0A7F\u0A80-\u0AFF\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0600-\u06FF]/.test(q)) {
       // Native-script query: ask the backend multilingual search
       let active = true
       const timer = setTimeout(() => {

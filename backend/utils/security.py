@@ -54,12 +54,27 @@ def create_access_token(user_id: int, email: str, role: str = "PATIENT") -> str:
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
-def decode_access_token(token: str) -> dict | None:
-    """Decode and verify a JWT; returns the payload or None if invalid."""
+def decode_access_token_verbose(token: str) -> tuple[dict | None, str | None]:
+    """Decode and verify a JWT, explaining why it was rejected.
+
+    Returns ``(payload, None)`` for a valid token and ``(None, reason)``
+    where reason is ``"expired"`` or ``"invalid"``. Clients need the
+    difference: an expired session is a normal end-of-session, while an
+    invalid signature/token is a security event.
+    """
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        return payload if payload.get("sub") else None
     except jwt.ExpiredSignatureError:
-        return None
+        return None, "expired"
     except jwt.InvalidTokenError:
-        return None
+        return None, "invalid"
+
+    if not payload.get("sub"):
+        return None, "invalid"
+    return payload, None
+
+
+def decode_access_token(token: str) -> dict | None:
+    """Decode and verify a JWT; returns the payload or None if unusable."""
+    payload, _reason = decode_access_token_verbose(token)
+    return payload

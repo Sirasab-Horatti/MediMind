@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class UserRegister(BaseModel):
@@ -93,6 +93,35 @@ class ProfileUpdate(BaseModel):
     auto_speak: bool | None = None
     save_voice_messages: bool | None = None
     speech_rate: float | None = Field(default=None, ge=0.5, le=2.0)
+
+
+class HealthContextUpdate(BaseModel):
+    """Patient-editable health context (MediMind 9.4, Phase 3).
+
+    Every field is optional and only what is sent is changed. Lists are
+    bounded and trimmed; nothing is inferred from a missing field.
+    """
+
+    age: int | None = Field(default=None, ge=1, le=120)
+    sex: str | None = Field(default=None, max_length=20)
+    allergies: list[str] | None = Field(default=None, max_length=30)
+    existing_conditions: list[str] | None = Field(default=None, max_length=30)
+    current_medications: list[str] | None = Field(default=None, max_length=30)
+
+    @field_validator("allergies", "existing_conditions", "current_medications")
+    @classmethod
+    def _clean_list(cls, value):
+        if value is None:
+            return None
+        cleaned = []
+        for item in value:
+            text = str(item).strip()
+            if not text:
+                continue
+            if len(text) > 200:
+                raise ValueError("Each entry must be 200 characters or fewer.")
+            cleaned.append(text)
+        return cleaned
 
 
 class TokenResponse(BaseModel):

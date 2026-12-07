@@ -196,7 +196,7 @@ export default function MedicalReportDetail() {
 
   const isCardiac = report.report_type === 'CARDIAC' && specialty.available
   const isDiabetes = report.report_type === 'DIABETES' && specialty.available
-  const downloadUrl = medicalReportsAPI.downloadUrl(report.id)
+  const downloadPath = medicalReportsAPI.downloadPath(report.id)
 
   return (
     <div>
@@ -222,7 +222,7 @@ export default function MedicalReportDetail() {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              onClick={() => downloadProtectedDocument(downloadUrl, report.file_name)}
+              onClick={() => downloadProtectedDocument(downloadPath, report.file_name)}
             >
               <IconDownload size={14} /> Download
             </button>
@@ -479,14 +479,14 @@ export default function MedicalReportDetail() {
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => downloadProtectedDocument(downloadUrl, report.file_name)}
+            onClick={() => downloadProtectedDocument(downloadPath, report.file_name)}
           >
             <IconDownload size={14} /> Download original
           </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => viewProtectedDocument(`${downloadUrl}?inline=1`)}
+            onClick={() => viewProtectedDocument(`${downloadPath}?inline=1`)}
           >
             <IconFileText size={14} /> Open in new tab
           </button>
@@ -494,7 +494,7 @@ export default function MedicalReportDetail() {
         {showPreview && (
           <div style={{ marginTop: 10 }}>
             {(report.file_type === 'application/pdf' || report.file_type === 'image/png' || report.file_type === 'image/jpeg') && (
-              <AuthenticatedPreview url={`${downloadUrl}?inline=1`} fileType={report.file_type} />
+              <AuthenticatedPreview url={`${downloadPath}?inline=1`} fileType={report.file_type} />
             )}
             {report.file_type === 'text/plain' && (
               <pre className="small" style={{ background: 'var(--bg, #f8fafc)', padding: 14, borderRadius: 10, overflow: 'auto', maxHeight: 420 }}>

@@ -32,8 +32,10 @@ deterministic, database-driven and runs with or without any AI provider.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.database.tables import (
@@ -173,11 +175,25 @@ def _match_disease_knowledge(db: Session, canonical_symptoms: list[str]) -> list
         entry["best_weight"] = max(entry["best_weight"], weight)
         if source is not None and source.source_key not in entry["sources"]:
             entry["sources"][source.source_key] = _source_dict(source)
+    # How much of each condition's documented picture is present. Two matches
+    # out of six documented features are more informative than two out of
+    # twelve, and a condition that documents many features but matches only a
+    # few must not outrank a closer fit.
+    totals = dict(
+        db.query(DiseaseSymptom.disease_id, func.count(DiseaseSymptom.id))
+        .filter(DiseaseSymptom.disease_id.in_(list(candidates)))
+        .group_by(DiseaseSymptom.disease_id)
+        .all()
+    ) if candidates else {}
+
     results = []
     for entry in candidates.values():
         # Relevance: matched common-weight + coverage shaping, capped < 1
         n = len(entry["matched_symptoms"])
-        relevance = min(0.95, entry["best_weight"] * (1.0 + 0.15 * (n - 1)))
+        total = totals.get(entry["disease"].id) or n
+        coverage = n / total if total else 1.0
+        relevance = min(0.95, entry["best_weight"] * (1.0 + 0.15 * (n - 1))
+                       * (0.6 + 0.4 * coverage))
         results.append({
             "disease": entry["disease"],
             "matched_symptoms": sorted(entry["matched_symptoms"]),
@@ -208,6 +224,28 @@ def _phrase_matches(report: set[str], phrase: str | None) -> bool:
     return False
 
 
+# A documented red-flag finding such as "widespread redness with fever, pain,
+# or skin peeling" qualifies the symptom. A single generic word from the
+# qualifier list must not be satisfied by a longer, unrelated concept:
+# "joint pain" is not the skin pain the rule is about. Anything more specific
+# keeps the existing phrase matching.
+_GENERIC_FINDING_QUALIFIERS = {"pain", "discomfort", "swelling", "redness"}
+
+
+def _finding_fragments(finding: str) -> list[str]:
+    text = (finding or "").strip().lower()
+    if " with " in text:
+        text = text.split(" with ", 1)[1]
+    parts = re.split(r",|\bor\b|\band\b", text)
+    return [part.strip(" .") for part in parts if part.strip(" .")]
+
+
+def _fragment_matches(report: set[str], fragment: str) -> bool:
+    if fragment in _GENERIC_FINDING_QUALIFIERS:
+        return fragment in report
+    return _phrase_matches(report, fragment)
+
+
 def _red_flag_evaluation(db: Session, canonical_symptoms: list[str]) -> list[dict]:
     """Evaluate active red flags against reported symptoms (section 9).
 
@@ -228,8 +266,8 @@ def _red_flag_evaluation(db: Session, canonical_symptoms: list[str]) -> list[dic
         if not _phrase_matches(report, flag.symptom):
             continue
         if flag.finding:
-            fragments = [f.strip() for f in flag.finding.replace(";", ",").split(",") if f.strip()]
-            if not any(_phrase_matches(report, frag) for frag in fragments):
+            fragments = _finding_fragments(flag.finding)
+            if not any(_fragment_matches(report, frag) for frag in fragments):
                 continue
         fired.append({
             "id": flag.id,

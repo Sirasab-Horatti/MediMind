@@ -19,6 +19,29 @@ except ImportError:  # pragma: no cover
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = BASE_DIR.parent
 
+
+def _resolve_database_url(url: str) -> str:
+    """Anchor a relative SQLite database path to the project root.
+
+    ``sqlite:///medimind.db`` is relative to the PROCESS working directory.
+    Starting uvicorn from another folder silently opened (or created) a
+    different database, so perfectly valid tokens referenced a user id that
+    did not exist there - surfacing as "session invalid" across the app.
+    Absolute paths, ``:memory:`` and non-SQLite URLs are returned unchanged.
+    """
+    prefix = "sqlite:///"
+    if not url.startswith(prefix) or url.startswith("sqlite:////"):
+        return url
+
+    path = url[len(prefix):]
+    if path in ("", ":memory:"):
+        return url
+    # Absolute POSIX path, or a Windows drive path (C:/..., C:\\...)
+    if path.startswith("/") or (len(path) > 1 and path[1] == ":"):
+        return url
+
+    return prefix + (PROJECT_ROOT / path).as_posix()
+
 # Load backend/.env if present
 if load_dotenv is not None:
     load_dotenv(BASE_DIR / ".env")
@@ -50,9 +73,11 @@ class Settings:
 
     # --- Database ----------------------------------------------------
     # Works with sqlite (default) or an external MySQL/PostgreSQL URL.
-    DATABASE_URL: str = _get(
-        "DATABASE_URL",
-        f"sqlite:///{(PROJECT_ROOT / 'medimind.db').as_posix()}",
+    DATABASE_URL: str = _resolve_database_url(
+        _get(
+            "DATABASE_URL",
+            f"sqlite:///{(PROJECT_ROOT / 'medimind.db').as_posix()}",
+        )
     )
 
     # --- CORS ---------------------------------------------------------
@@ -125,6 +150,11 @@ class Settings:
     # hashed-embedding hybrid with zero external dependencies.
     SEMANTIC_RETRIEVAL: str = _get("SEMANTIC_RETRIEVAL", "hashing")
 
+    # --- Runtime environment (13.3) --------------------------------------
+    # development | production. Production enables strict startup checks.
+    ENVIRONMENT: str = _get("ENVIRONMENT", "development").strip().lower()
+    LOG_LEVEL: str = _get("LOG_LEVEL", "INFO").strip().upper()
+
     # --- Metadata -------------------------------------------------------
     APP_NAME: str = "MediMind API"
     APP_DESCRIPTION: str = (
@@ -135,3 +165,63 @@ class Settings:
 
 
 settings = Settings()
+
+
+# Weak values that must never reach production.
+_DEV_SECRET_PLACEHOLDERS = {
+    "CHANGE-ME-dev-secret",
+    "change-me",
+    "secret",
+    "your-secret-key",
+    "",
+}
+
+
+def is_production() -> bool:
+    return settings.ENVIRONMENT in {"production", "prod"}
+
+
+def validate_settings() -> list[str]:
+    """Validate required configuration as early as possible (13.3).
+
+    Returns human-readable problems. In production every problem is fatal
+    (the app refuses to start); in development they are logged as warnings
+    so local work is never blocked by a missing production secret.
+
+    Messages never include secret values - only the variable name.
+    """
+    problems: list[str] = []
+
+    secret = (settings.SECRET_KEY or "").strip()
+    if is_production():
+        if secret in _DEV_SECRET_PLACEHOLDERS or len(secret) < 32:
+            problems.append(
+                "SECRET_KEY must be a random value of at least 32 characters in production."
+            )
+
+    if not 5 <= settings.ACCESS_TOKEN_EXPIRE_MINUTES <= 43200:
+        problems.append("ACCESS_TOKEN_EXPIRE_MINUTES must be between 5 and 43200 (30 days).")
+
+    if not 1 <= settings.MEDICAL_REPORT_MAX_SIZE_MB <= 100:
+        problems.append("MEDICAL_REPORT_MAX_SIZE_MB must be between 1 and 100.")
+
+    if not settings.ALLOWED_ORIGINS:
+        problems.append("ALLOWED_ORIGINS must list at least one frontend origin.")
+
+    if not (settings.DATABASE_URL or "").strip():
+        problems.append("DATABASE_URL must not be empty.")
+
+    if is_production() and settings.DATABASE_URL.startswith("sqlite"):
+        problems.append(
+            "DATABASE_URL uses SQLite in production; PostgreSQL is recommended for concurrency."
+        )
+
+    return problems
+
+
+def enforce_settings() -> list[str]:
+    """Raise on fatal production problems, otherwise return warnings."""
+    problems = validate_settings()
+    if problems and is_production():
+        raise RuntimeError("Invalid configuration: " + " ".join(problems))
+    return problems

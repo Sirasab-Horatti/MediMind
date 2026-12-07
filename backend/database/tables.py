@@ -293,6 +293,20 @@ class User(Base):
         Float, nullable=False, default=1.0, server_default=text("1.0")
     )
 
+    # MediMind 9.4 - clinical reviewer qualification (Phase 4).
+    # Approving clinical medicine content requires a verified DOCTOR; the
+    # platform ADMIN role alone never grants clinical-review authority.
+    clinical_credential: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    clinical_reviewer_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    clinical_reviewer_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    clinical_reviewer_verified_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     symptom_records: Mapped[list["SymptomRecord"]] = relationship(
@@ -1362,6 +1376,23 @@ class Disease(Base):
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="ACTIVE", server_default="ACTIVE", index=True
     )
+    # MediMind 10.0 - clinical profile review state. A profile can be used for
+    # ranking only while status is ACTIVE, but its review state is always
+    # surfaced so an unreviewed profile is never presented as signed off.
+    # DRAFT | PENDING_REVIEW | APPROVED | RETIRED
+    profile_status: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, default="PENDING_REVIEW",
+        server_default="PENDING_REVIEW", index=True,
+    )
+    profile_reviewed_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    profile_reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # MediMind 11.0 - measured profile completeness (0..1) and the exact
+    # fields that are missing. Computed from stored rows by the audit tool;
+    # never an estimate and never filled with invented content.
+    profile_completeness: Mapped[float | None] = mapped_column(Float, nullable=True)
+    profile_gaps_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_id: Mapped[int | None] = mapped_column(
         ForeignKey("clinical_sources.id", ondelete="SET NULL"), nullable=True
     )
@@ -1419,6 +1450,29 @@ class DiseaseSymptom(Base):
     age_context: Mapped[str | None] = mapped_column(String(40), nullable=True)
     sex_context: Mapped[str | None] = mapped_column(String(20), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # MediMind 13.8 - structured relationship metadata (spec section 3). The
+    # clinical significance is what the engine uses to decide whether a
+    # reported symptom is characteristic of the condition, merely associated
+    # with it, or evidence against it. It is curated per row, never inferred
+    # at query time, and every row keeps its own review state.
+    clinical_significance: Mapped[str | None] = mapped_column(
+        String(40), nullable=True, index=True)
+    evidence_category: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # SUPPORTS | WEAKENS. A CONTRADICTING significance is always WEAKENS.
+    direction: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # GUIDELINE | SYSTEMATIC_REVIEW | OBSERVATIONAL | EXPERT_CONSENSUS |
+    # PATIENT_EDUCATION
+    evidence_quality: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    review_status: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, default="PENDING_REVIEW",
+        server_default="PENDING_REVIEW", index=True,
+    )
+    symptom_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # EARLY | ESTABLISHED | ADVANCED | ANY - stage at which the feature is
+    # typically documented. A feature documented only for advanced disease
+    # must not be expected in an early presentation.
+    stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    source_date: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("disease_id", "symptom_name", "relationship_type",
@@ -1488,6 +1542,23 @@ class DiseaseTest(Base):
         ForeignKey("clinical_sources.id", ondelete="SET NULL"), nullable=True
     )
     source_version: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    # MediMind 10.0 - diagnostic test integration. Timing, interpretation and
+    # the limits of a negative result are stored explicitly so the engine never
+    # treats an unverified/poorly timed negative result as proof of absence.
+    clinical_context: Mapped[str | None] = mapped_column(Text, nullable=True)
+    timing_window: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    positive_interpretation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    negative_limitation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # MediMind 11.0 - what a negative result does and does not mean, and the
+    # factors that change interpretation (timing, specimen, prior treatment).
+    negative_interpretation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    factors_affecting: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # DRAFT | PENDING_REVIEW | APPROVED | RETIRED
+    review_status: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, default="PENDING_REVIEW"
+    )
+    # Stable key used when a patient reports a test result (10.0).
+    test_key: Mapped[str | None] = mapped_column(String(60), nullable=True, index=True)
 
     __table_args__ = (
         UniqueConstraint("disease_id", "test_name", name="uq_disease_test"),
@@ -1562,6 +1633,83 @@ class DiseaseDifferential(Base):
 
     __table_args__ = (
         UniqueConstraint("disease_id", "alternative_disease_id", name="uq_disease_differential"),
+    )
+
+
+# MediMind 10.0 - structured discrimination rules.
+#
+# A rule answers "does this finding count for, against, or require
+# investigation for this condition?". Direction is never inferred from
+# wording; it is stored. Rules seeded from official guidance start as
+# PENDING_REVIEW: they may inform and select questions, but only an
+# APPROVED rule (verified clinician) can support a leading consideration.
+DIRECTION_SUPPORTS = "SUPPORTS"
+DIRECTION_WEAKENS = "WEAKENS"
+DIRECTION_EXCLUDES = "EXCLUDES"
+DIRECTION_REQUIRES = "REQUIRES_INVESTIGATION"
+DISCRIMINATOR_DIRECTIONS = (
+    DIRECTION_SUPPORTS, DIRECTION_WEAKENS, DIRECTION_EXCLUDES, DIRECTION_REQUIRES,
+)
+RULE_REVIEW_PENDING = "PENDING_REVIEW"
+RULE_REVIEW_APPROVED = "APPROVED"
+# 13.0 - a rejected rule is a clinical decision ("this relationship is not
+# supported"), distinct from a retired rule ("withdrawn from use"). Neither
+# is evidence, and neither is deleted.
+RULE_REVIEW_REJECTED = "REJECTED"
+RULE_REVIEW_RETIRED = "RETIRED"
+# 13.1 - the reviewer agrees the relationship may matter but the rule as
+# written (finding key, direction, source or rationale) must be corrected.
+# It is not evidence in the meantime.
+RULE_REVIEW_NEEDS_REVISION = "NEEDS_REVISION"
+RULE_REVIEW_STATES = (
+    RULE_REVIEW_PENDING, RULE_REVIEW_APPROVED,
+    RULE_REVIEW_REJECTED, RULE_REVIEW_RETIRED, RULE_REVIEW_NEEDS_REVISION,
+)
+
+
+class DiseaseDiscriminator(Base):
+    """Finding -> direction rule for one condition (10.0).
+
+    ``finding_key`` is a normalized concept: a canonical symptom
+    (``fever``), an absence (``absent:rash``), an exposure
+    (``exposure:mosquito``), a duration band (``duration:3-7d``), an age
+    band (``age:<5``) or a test result (``test:malaria_rdt:positive``).
+    """
+
+    __tablename__ = "disease_discriminators"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    disease_id: Mapped[int] = mapped_column(
+        ForeignKey("diseases.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    finding_key: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    finding_label: Mapped[str] = mapped_column(String(200), nullable=False)
+    direction: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    weight: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clinical_sources.id", ondelete="SET NULL"), nullable=True
+    )
+    source_version: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    # DRAFT | PENDING_REVIEW | APPROVED | RETIRED
+    review_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=RULE_REVIEW_PENDING,
+        server_default=RULE_REVIEW_PENDING, index=True,
+    )
+    # MediMind 11.0 - each rule is versioned; approval history is kept in the
+    # audit log together with reviewer id and timestamp.
+    version: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="1.0", server_default="1.0"
+    )
+    reviewed_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("disease_id", "finding_key", "direction",
+                         name="uq_disease_discriminator"),
     )
 
 
@@ -2237,6 +2385,177 @@ def _table_exists(conn, table: str) -> bool:
     return row is not None
 
 
+# ----------------------------------------------------------------------
+# MediMind 12.0 - guided assessment sessions
+# ----------------------------------------------------------------------
+
+STAGE_SYMPTOMS = "SYMPTOMS"
+STAGE_QUESTIONS = "QUESTIONS"
+STAGE_REPORTS = "REPORTS"
+STAGE_REVIEW = "REVIEW"
+STAGE_ASSESSMENT = "ASSESSMENT"
+
+
+# ----------------------------------------------------------------------
+# MediMind 13.8 - structured disease profile sections.
+#
+# The 20-field disease knowledge model needs narrative fields that do not fit
+# a symptom/finding/test row: early versus advanced presentation, typical
+# duration and progression, age considerations, environmental/travel
+# exposures, and documented contradictory findings. Each section is stored
+# separately so it carries its own source, evidence quality and review state,
+# and so a missing section is visible as a gap instead of being silently
+# absent. Nothing here is auto-generated.
+# ----------------------------------------------------------------------
+
+SIGNIFICANCE_HIGHLY_DISCRIMINATING = "HIGHLY_DISCRIMINATING"
+SIGNIFICANCE_CHARACTERISTIC = "CHARACTERISTIC"
+SIGNIFICANCE_COMMON = "COMMON"
+SIGNIFICANCE_ASSOCIATED = "ASSOCIATED"
+SIGNIFICANCE_POSSIBLE = "POSSIBLE"
+SIGNIFICANCE_CONTRADICTING = "CONTRADICTING"
+SIGNIFICANCE_LEVELS = (
+    SIGNIFICANCE_HIGHLY_DISCRIMINATING, SIGNIFICANCE_CHARACTERISTIC,
+    SIGNIFICANCE_COMMON, SIGNIFICANCE_ASSOCIATED, SIGNIFICANCE_POSSIBLE,
+    SIGNIFICANCE_CONTRADICTING,
+)
+CHARACTERISTIC_SIGNIFICANCES = (
+    SIGNIFICANCE_HIGHLY_DISCRIMINATING, SIGNIFICANCE_CHARACTERISTIC,
+    SIGNIFICANCE_COMMON,
+)
+
+STAGE_EARLY = "EARLY"
+STAGE_ESTABLISHED = "ESTABLISHED"
+STAGE_ADVANCED = "ADVANCED"
+STAGE_ANY = "ANY"
+STAGES = (STAGE_EARLY, STAGE_ESTABLISHED, STAGE_ADVANCED, STAGE_ANY)
+
+EVIDENCE_QUALITY_GUIDELINE = "GUIDELINE_RECOMMENDATION"
+EVIDENCE_QUALITY_REVIEW = "SYSTEMATIC_REVIEW"
+EVIDENCE_QUALITY_OBSERVATIONAL = "OBSERVATIONAL"
+EVIDENCE_QUALITY_CONSENSUS = "EXPERT_CONSENSUS"
+EVIDENCE_QUALITY_EDUCATION = "PATIENT_EDUCATION"
+EVIDENCE_QUALITIES = (
+    EVIDENCE_QUALITY_GUIDELINE, EVIDENCE_QUALITY_REVIEW,
+    EVIDENCE_QUALITY_OBSERVATIONAL, EVIDENCE_QUALITY_CONSENSUS,
+    EVIDENCE_QUALITY_EDUCATION,
+)
+
+SECTION_EARLY_SYMPTOMS = "EARLY_SYMPTOMS"
+SECTION_ADVANCED_SYMPTOMS = "ADVANCED_SYMPTOMS"
+SECTION_DURATION_PROGRESSION = "DURATION_PROGRESSION"
+SECTION_AGE_CONSIDERATIONS = "AGE_CONSIDERATIONS"
+SECTION_EXPOSURES = "EXPOSURES"
+SECTION_CONTRADICTORY_FINDINGS = "CONTRADICTORY_FINDINGS"
+PROFILE_SECTION_KEYS = (
+    SECTION_EARLY_SYMPTOMS, SECTION_ADVANCED_SYMPTOMS,
+    SECTION_DURATION_PROGRESSION, SECTION_AGE_CONSIDERATIONS,
+    SECTION_EXPOSURES, SECTION_CONTRADICTORY_FINDINGS,
+)
+
+
+class DiseaseProfileSection(Base):
+    """One provenanced, reviewable section of a disease profile."""
+
+    __tablename__ = "disease_profile_sections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    disease_id: Mapped[int] = mapped_column(
+        ForeignKey("diseases.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    section_key: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    # JSON list for symptom/exposure/contradiction sections; JSON object with
+    # a "summary" string for narrative sections. Never free-text HTML.
+    content_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_id: Mapped[int | None] = mapped_column(
+        ForeignKey("clinical_sources.id", ondelete="SET NULL"), nullable=True
+    )
+    source_version: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    evidence_quality: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    review_status: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, default=RULE_REVIEW_PENDING,
+        server_default=RULE_REVIEW_PENDING, index=True,
+    )
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+    __table_args__ = (
+        UniqueConstraint("disease_id", "section_key",
+                         name="uq_disease_profile_section"),
+    )
+
+
+class AssessmentSession(Base):
+    """One resumable, multi-stage patient assessment (12.0).
+
+    The session stores the structured state only: the symptoms the patient
+    entered, the follow-up answers (skipped questions are recorded separately
+    and never as negatives), a snapshot of any linked report's extracted
+    findings, and the final gated assessment. The uploaded document itself
+    stays in medical_reports under its own access rules - this row only
+    references it, so nothing sensitive is duplicated.
+
+    Access is owner-only. Another patient, a doctor or an admin receives the
+    same 404 as a non-existent session, so the id cannot be used to probe.
+    """
+
+    __tablename__ = "assessment_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        String(36), nullable=False, unique=True, index=True
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # SYMPTOMS | QUESTIONS | REPORTS | REVIEW | ASSESSMENT
+    stage: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=STAGE_QUESTIONS,
+        server_default=STAGE_QUESTIONS, index=True,
+    )
+    # Completed ordinary follow-up rounds (max two, six questions each).
+    question_round: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    symptoms_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="[]", server_default="[]"
+    )
+    context_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    answers_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="{}", server_default="{}"
+    )
+    skipped_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="[]", server_default="[]"
+    )
+    # Extracted report snapshot + whether the patient confirmed it as theirs.
+    report_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The final gate block shown to the patient (never a raw model output).
+    assessment_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    engine_version: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="assessment-12.0",
+        server_default="assessment-12.0",
+    )
+    prediction_id: Mapped[int | None] = mapped_column(
+        ForeignKey("predictions.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    user: Mapped["User"] = relationship(foreign_keys=[user_id])
+
+
 def run_safe_migrations() -> list[str]:
     """Add columns/tables introduced after 3.0 without touching existing data.
 
@@ -2252,6 +2571,28 @@ def run_safe_migrations() -> list[str]:
                 text("ALTER TABLE users ADD COLUMN role VARCHAR(20) NOT NULL DEFAULT 'PATIENT'")
             )
             applied.append("users.role")
+
+        # MediMind 9.4: clinical reviewer qualification (additive only)
+        if _table_exists(conn, "users"):
+            if not _column_exists(conn, "users", "clinical_credential"):
+                conn.execute(text("ALTER TABLE users ADD COLUMN clinical_credential VARCHAR(160)"))
+                applied.append("users.clinical_credential")
+            if not _column_exists(conn, "users", "clinical_reviewer_verified"):
+                conn.execute(
+                    text("ALTER TABLE users ADD COLUMN clinical_reviewer_verified "
+                         "BOOLEAN NOT NULL DEFAULT 0")
+                )
+                applied.append("users.clinical_reviewer_verified")
+            if not _column_exists(conn, "users", "clinical_reviewer_verified_at"):
+                conn.execute(
+                    text("ALTER TABLE users ADD COLUMN clinical_reviewer_verified_at DATETIME")
+                )
+                applied.append("users.clinical_reviewer_verified_at")
+            if not _column_exists(conn, "users", "clinical_reviewer_verified_by"):
+                conn.execute(
+                    text("ALTER TABLE users ADD COLUMN clinical_reviewer_verified_by INTEGER")
+                )
+                applied.append("users.clinical_reviewer_verified_by")
 
         if _table_exists(conn, "predictions"):
             if not _column_exists(conn, "predictions", "review_status"):
@@ -2387,6 +2728,80 @@ def run_safe_migrations() -> list[str]:
                 if not _column_exists(conn, "clinical_parameters", col):
                     conn.execute(text(f"ALTER TABLE clinical_parameters ADD COLUMN {col} {ddl}"))
                     applied.append(f"clinical_parameters.{col}")
+
+        # MediMind 10.0 - evidence-based clinical intelligence. ADD COLUMN only;
+        # disease_discriminators is a NEW table created by create_all.
+        if _table_exists(conn, "diseases"):
+            for col, ddl in (
+                ("profile_status", "VARCHAR(20) NOT NULL DEFAULT 'PENDING_REVIEW'"),
+                ("profile_reviewed_by", "INTEGER"),
+                ("profile_reviewed_at", "DATETIME"),
+            ):
+                if not _column_exists(conn, "diseases", col):
+                    conn.execute(text(f"ALTER TABLE diseases ADD COLUMN {col} {ddl}"))
+                    applied.append(f"diseases.{col}")
+
+        if _table_exists(conn, "disease_tests"):
+            for col, ddl in (
+                ("clinical_context", "TEXT"),
+                ("timing_window", "VARCHAR(200)"),
+                ("positive_interpretation", "TEXT"),
+                ("negative_limitation", "TEXT"),
+                ("review_status", "VARCHAR(20) DEFAULT 'PENDING_REVIEW'"),
+                ("test_key", "VARCHAR(60)"),
+            ):
+                if not _column_exists(conn, "disease_tests", col):
+                    conn.execute(text(f"ALTER TABLE disease_tests ADD COLUMN {col} {ddl}"))
+                    applied.append(f"disease_tests.{col}")
+
+        # MediMind 11.0 - measured profile completeness + richer test
+        # interpretation + rule version. ADD COLUMN only, all nullable or
+        # defaulted (no rewrite of existing curated content).
+        if _table_exists(conn, "diseases"):
+            for col, ddl in (
+                ("profile_completeness", "FLOAT"),
+                ("profile_gaps_json", "TEXT"),
+            ):
+                if not _column_exists(conn, "diseases", col):
+                    conn.execute(text(f"ALTER TABLE diseases ADD COLUMN {col} {ddl}"))
+                    applied.append(f"diseases.{col}")
+
+        if _table_exists(conn, "disease_tests"):
+            for col, ddl in (
+                ("negative_interpretation", "TEXT"),
+                ("factors_affecting", "TEXT"),
+            ):
+                if not _column_exists(conn, "disease_tests", col):
+                    conn.execute(text(f"ALTER TABLE disease_tests ADD COLUMN {col} {ddl}"))
+                    applied.append(f"disease_tests.{col}")
+
+        if _table_exists(conn, "disease_discriminators") and not _column_exists(
+                conn, "disease_discriminators", "version"):
+            conn.execute(text(
+                "ALTER TABLE disease_discriminators ADD COLUMN version VARCHAR(20) "
+                "NOT NULL DEFAULT '1.0'"))
+            applied.append("disease_discriminators.version")
+
+        # MediMind 13.8 - structured symptom-disease relationship metadata.
+        # ADD COLUMN only; existing curated relationships are backfilled by
+        # clinical_seed_13_8 (significance derived from the stored relationship
+        # type, never invented). disease_profile_sections is a NEW table
+        # created by create_all.
+        if _table_exists(conn, "disease_symptoms"):
+            for col, ddl in (
+                ("clinical_significance", "VARCHAR(40)"),
+                ("evidence_category", "VARCHAR(40)"),
+                ("direction", "VARCHAR(20)"),
+                ("evidence_quality", "VARCHAR(30)"),
+                ("review_status", "VARCHAR(20) DEFAULT 'PENDING_REVIEW'"),
+                ("symptom_id", "INTEGER"),
+                ("stage", "VARCHAR(20)"),
+                ("source_date", "VARCHAR(20)"),
+            ):
+                if not _column_exists(conn, "disease_symptoms", col):
+                    conn.execute(text(
+                        f"ALTER TABLE disease_symptoms ADD COLUMN {col} {ddl}"))
+                    applied.append(f"disease_symptoms.{col}")
 
         if applied:
             conn.commit()

@@ -81,14 +81,14 @@ export default function VoiceAssessment() {
           JSON.stringify({ ...data, executed_agents: data.executed_agents || [] }),
         )
         setStep('result')
-        // Speak a concise, safe summary (never the diagnosis as a statement)
-        if (prefs.voice_enabled && prefs.auto_speak && data.predicted_condition) {
-          const pct = data.confidence != null ? ` Confidence ${Math.round(data.confidence * 100)} percent.` : ''
-          speak(
-            `Preliminary assessment complete. Possible condition: ${data.predicted_condition}.${pct} ` +
-              'This is not a medical diagnosis. Please consult a doctor.',
-            { lang: locale, rate: prefs.speech_rate || 1.0 },
-          )
+        // Speak only the gated assessment. The model's top match is never
+        // spoken as a possible condition (MediMind 12.0).
+        const gate = data.patient_assessment
+        if (prefs.voice_enabled && prefs.auto_speak && gate) {
+          const spoken = gate.status === 'POSSIBLE_CONDITION' && gate.condition
+            ? `${gate.patient_message} This is not a medical diagnosis. Please consult a doctor.`
+            : `${gate.headline}. ${gate.patient_message} This is not a medical diagnosis. Please consult a doctor.`
+          speak(spoken, { lang: locale, rate: prefs.speech_rate || 1.0 })
         }
       })
       .catch((err) => {
@@ -310,13 +310,15 @@ export default function VoiceAssessment() {
 
           <div className="meta-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, margin: '14px 0' }}>
             <div>
-              <div className="small muted">Possible condition</div>
-              <div style={{ fontWeight: 700, textTransform: 'capitalize' }}>{assessment.predicted_condition || '—'}</div>
+              <div className="small muted">Assessment status</div>
+              <div style={{ fontWeight: 700 }}>
+                {(assessment.patient_assessment || assessment.assessment)?.headline || 'Assessment unavailable'}
+              </div>
             </div>
             <div>
-              <div className="small muted">Model confidence</div>
-              <div style={{ fontWeight: 700 }}>
-                {assessment.confidence != null ? `${(assessment.confidence * 100).toFixed(1)}%` : 'N/A'}
+              <div className="small muted">Possible condition</div>
+              <div style={{ fontWeight: 700, textTransform: 'capitalize' }}>
+                {(assessment.patient_assessment || assessment.assessment)?.condition?.name || 'No condition named'}
               </div>
             </div>
             <div>
@@ -329,9 +331,13 @@ export default function VoiceAssessment() {
             </div>
           </div>
 
-          {assessment.predicted_condition && (
+          {(assessment.patient_assessment || assessment.assessment) && (
             <AudioPlayerBar
-              text={`Preliminary assessment. Possible condition: ${assessment.predicted_condition}. This is not a medical diagnosis. Please consult a doctor.`}
+              text={
+                (assessment.patient_assessment || assessment.assessment).condition
+                  ? `${(assessment.patient_assessment || assessment.assessment).patient_message} This is not a medical diagnosis. Please consult a doctor.`
+                  : `${(assessment.patient_assessment || assessment.assessment).headline}. ${(assessment.patient_assessment || assessment.assessment).patient_message} This is not a medical diagnosis. Please consult a doctor.`
+              }
               label="Listen to summary"
               autoSpeak={prefs.voice_enabled && prefs.auto_speak}
             />

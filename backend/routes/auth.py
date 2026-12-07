@@ -116,14 +116,14 @@ def login(payload: UserLogin, request: Request, db: Session = Depends(get_db)):
 
     # Same generic message for unknown email / wrong password (no user probing)
     if user is None or not verify_password(payload.password, user.password_hash):
-        # Audit failed attempts without ever storing the password itself
-        probe = db.query(User).filter(User.email == email).first()
+        # Audit failed attempts without ever storing the password itself.
+        # (13.3: reuse the lookup above instead of querying the same row twice.)
         audit.record_audit(
             db,
             action=audit.ACTION_LOGIN_FAILED,
-            user=probe,
+            user=user,
             resource_type="user",
-            resource_id=probe.id if probe else None,
+            resource_id=user.id if user else None,
             ip_address=audit.client_ip(request),
             metadata={"reason": "invalid_credentials"},
         )

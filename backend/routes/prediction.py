@@ -83,6 +83,20 @@ def predict(
             explanation = None
 
     # ------------------------------------------------------------------
+    # MediMind 12.0: the single patient-facing assessment gate
+    # ------------------------------------------------------------------
+    # The ML output above is an internal statistical match. Whether ANY
+    # condition may be named to the patient is decided only here, by the
+    # central gate over structured evidence. Legacy callers still receive
+    # `predicted_condition` for the clinical record, but it is explicitly
+    # marked as not patient-facing and is never rendered as the result.
+    patient_assessment = _patient_assessment(
+        db, payload, state, getattr(state, "selected_severity", None))
+    assessment_status = (patient_assessment or {}).get("status")
+    patient_message = (patient_assessment or {}).get("patient_message")
+    leading_consideration = (patient_assessment or {}).get("condition")
+
+    # ------------------------------------------------------------------
     # MediMind 6.0: document + symptom fusion (EXPLICIT consent required)
     # ------------------------------------------------------------------
     # The ML model input is NEVER modified with document values (it is a
@@ -184,6 +198,23 @@ def predict(
             medical_report_context=report_context,
             medical_report_available=report_available,
             disease_knowledge_link=disease_link,
+            assessment_status=assessment_status,
+            patient_message=patient_message,
+            leading_consideration=leading_consideration,
+            patient_assessment=patient_assessment,
+            model_output_is_patient_facing=False,
+            model_top_match=(
+                {
+                    "condition": state.predicted_condition,
+                    "confidence": state.confidence,
+                    "used_for_patient_assessment": False,
+                    "note": (
+                        "Internal model output retained for the clinical record "
+                        "and evaluation. It is not the patient-facing result."
+                    ),
+                }
+                if state.predicted_condition else None
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -271,7 +302,50 @@ def predict(
         medical_report_context=report_context,
         medical_report_available=report_available,
         disease_knowledge_link=disease_link,
+        assessment_status=assessment_status,
+        patient_message=patient_message,
+        leading_consideration=leading_consideration,
+        patient_assessment=patient_assessment,
+        model_output_is_patient_facing=False,
+        model_top_match=(
+            {
+                "condition": state.predicted_condition,
+                "confidence": state.confidence,
+                "used_for_patient_assessment": False,
+                "note": (
+                    "Internal model output retained for the clinical record "
+                    "and evaluation. It is not the patient-facing result."
+                ),
+            }
+            if state.predicted_condition else None
+        ),
     )
+
+
+def _patient_assessment(db: Session, payload: PredictionRequest, state,
+                        severity: str | None) -> dict | None:
+    """Run the 12.0 gate over the same inputs the agent pipeline used.
+
+    A failure here must never surface the ML output as a result: if the gate
+    cannot run, no patient-facing assessment is produced (which the UI shows
+    as insufficient information, not as a condition).
+    """
+    try:
+        from backend.services import assessment_gate, clinical_intelligence
+
+        clinical = clinical_intelligence.assess(
+            db,
+            text=payload.text,
+            language=payload.language,
+            canonical_symptoms=state.extracted_symptoms,
+            age=payload.age,
+            sex=payload.gender,
+            duration=state.duration,
+            severity=state.severity or severity,
+        )
+        return assessment_gate.evaluate(clinical, final=True)
+    except Exception:
+        return None
 
 
 def _persist_symptom_occurrences(db: Session, record, prediction_id: int | None) -> None:

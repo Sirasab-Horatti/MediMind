@@ -71,3 +71,14 @@ class AssessmentResponse(BaseModel):
     # MediMind 9.0 (§24): provenanced disease knowledge linked to the ML
     # prediction - context only, the model's result is never overridden
     disease_knowledge_link: dict | None = None
+    # MediMind 12.0: the single patient-facing assessment gate. `predicted_
+    # condition` above is retained as the model's internal statistical match
+    # (clinical record / evaluation); it is NEVER the patient-facing result.
+    # Only `patient_assessment.condition` may name a condition, and only when
+    # the strict gate authorizes it.
+    assessment_status: str | None = None
+    patient_message: str | None = None
+    leading_consideration: dict | None = None
+    patient_assessment: dict | None = None
+    model_output_is_patient_facing: bool = False
+    model_top_match: dict | None = None

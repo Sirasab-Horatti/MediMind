@@ -57,6 +57,7 @@ function Section({ title, subtitle, children }) {
 
 export default function AdminClinicalKnowledge() {
   const [data, setData] = useState(null)
+  const [reviewDashboard, setReviewDashboard] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [busyDoc, setBusyDoc] = useState(null)
@@ -78,6 +79,12 @@ export default function AdminClinicalKnowledge() {
   }
 
   useEffect(load, [])
+
+  useEffect(() => {
+    api.get('/admin/clinical-knowledge/review-dashboard')
+      .then((r) => setReviewDashboard(r.data))
+      .catch(() => setReviewDashboard(null))
+  }, [])
 
   const loadMedicines = () => {
     medicineReviewAPI.list()
@@ -138,6 +145,51 @@ export default function AdminClinicalKnowledge() {
         they never silently edit source documents. New clinical guidance always
         passes the approval chain before it becomes active.
       </p>
+
+      {/* ---------------- Clinical review & evidence quality (11.0) ---------------- */}
+      {reviewDashboard?.summary && (
+        <Section
+          title="Clinical review & evidence quality (11.0)"
+          subtitle="Read-only. Only a verified clinician can approve a rule or profile; approval remains a separate audited action."
+        >
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
+            {[
+              ['Profiles pending review', reviewDashboard.summary.profiles_pending_review],
+              ['Rules pending review', reviewDashboard.summary.rules_pending_review],
+              ['Rules approved', reviewDashboard.summary.rules_approved],
+              ['Investigations incomplete', reviewDashboard.summary.tests_incomplete],
+              ['Outdated sources', reviewDashboard.summary.sources_outdated],
+              ['Profiles with relationship gaps', reviewDashboard.summary.profiles_with_relationship_gaps],
+              ['Open guideline conflicts', reviewDashboard.summary.open_guideline_conflicts],
+              ['Unresolvable rule keys', reviewDashboard.summary.unresolvable_rule_keys],
+            ].map(([label, value]) => (
+              <div key={label} style={{ border: '1px solid var(--border, #ddd)', borderRadius: 8, padding: 10 }}>
+                <div style={{ fontSize: 22, fontWeight: 700 }}>{value}</div>
+                <div className="small muted">{label}</div>
+              </div>
+            ))}
+          </div>
+          {(reviewDashboard.profiles.pending_review || []).length > 0 && (
+            <div style={{ marginTop: 14 }}>
+              <strong className="small">Profiles awaiting review (lowest completeness first)</strong>
+              <ul className="small muted" style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                {reviewDashboard.profiles.pending_review.slice(0, 8).map((profile) => (
+                  <li key={profile.disease_id}>
+                    {profile.canonical_name}
+                    {profile.completeness != null && ` — ${Math.round(profile.completeness * 100)}% of the documented checklist`}
+                    {profile.gaps && profile.gaps !== '[]' && ` · missing ${profile.gaps}`}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {(reviewDashboard.conflicts.contradictory_rules || []).length > 0 && (
+            <p className="small" style={{ margin: '10px 0 0', color: '#b54708' }}>
+              {reviewDashboard.conflicts.contradictory_rules.length} rule(s) support and weaken the same finding.
+            </p>
+          )}
+        </Section>
+      )}
 
       {/* ---------------- Source dashboard (§39) ---------------- */}
       <Section
@@ -244,7 +296,7 @@ export default function AdminClinicalKnowledge() {
       {/* ---------------- Medicine guidance review (9.2) ---------------- */}
       <Section
         title="Medicine guidance review (9.3)"
-        subtitle="Only APPROVED entries can appear in patient-facing guidance. Seeded entries are pending on purpose; a doctor or administrator must review them."
+        subtitle="Only APPROVED entries can appear in patient-facing guidance. Seeded entries are pending on purpose. Approval requires a DOCTOR account verified as a clinical reviewer — administrator permissions alone are never clinical authority."
       >
         {medError && <p className="small" style={{ color: '#b91c1c' }}>{medError}</p>}
         {medicines.length === 0 ? (

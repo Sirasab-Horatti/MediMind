@@ -20,11 +20,53 @@ const api = axios.create({
 // Auth token handling
 // ------------------------------------------------------------------
 
-const TOKEN_KEY = 'medimind_token'
-const USER_KEY = 'medimind_user'
+export const TOKEN_KEY = 'medimind_token'
+export const USER_KEY = 'medimind_user'
+
+/** Fired once when a previously stored session can no longer be trusted. */
+export const SESSION_INVALID_EVENT = 'medimind:session-invalid'
+/** Fired whenever the stored session changes (login, logout, cross-tab). */
+export const SESSION_CHANGED_EVENT = 'medimind:session-changed'
+
+// Endpoints that CREATE a session. A 401 from these means "wrong
+// credentials", never "your session expired" - they must not clear state
+// or redirect, or a failed login would look like an expired session.
+const SESSION_ENDPOINTS = ['/auth/login', '/auth/register', '/auth/bootstrap-admin']
+
+// Treat a token as unusable slightly before its real expiry so clock skew
+// cannot produce a request that is guaranteed to be rejected.
+const EXPIRY_SKEW_MS = 5000
+
+function isSessionEndpoint(url = '') {
+  const path = String(url).split('?')[0]
+  return SESSION_ENDPOINTS.some((endpoint) => path.endsWith(endpoint))
+}
+
+function emit(name, detail) {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(name, { detail }))
+}
+
+/** Decode a JWT payload without trusting it (signature is verified by the API). */
+function decodeTokenPayload(token) {
+  try {
+    const segment = String(token).split('.')[1]
+    if (!segment) return null
+    const base64 = segment.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const bytes = Uint8Array.from(atob(padded), (char) => char.charCodeAt(0))
+    return JSON.parse(new TextDecoder().decode(bytes))
+  } catch {
+    return null
+  }
+}
 
 export function getToken() {
-  return localStorage.getItem(TOKEN_KEY)
+  try {
+    return localStorage.getItem(TOKEN_KEY)
+  } catch {
+    return null
+  }
 }
 
 export function getStoredUser() {
@@ -36,25 +78,241 @@ export function getStoredUser() {
   }
 }
 
+/**
+ * Classify the stored session without a network round trip.
+ *
+ *   missing | expired | invalid | valid
+ */
+export function getSessionStatus(token = getToken()) {
+  if (!token) return { status: 'missing', expiresAt: null }
+  const payload = decodeTokenPayload(token)
+  if (!payload || !payload.exp) return { status: 'invalid', expiresAt: null }
+  const expiresAt = payload.exp * 1000
+  if (expiresAt - EXPIRY_SKEW_MS <= Date.now()) return { status: 'expired', expiresAt }
+  return { status: 'valid', expiresAt }
+}
+
+// Remember why the last stored session was discarded, so a reload can still
+// explain it (the in-memory React state is gone by then).
+let lastInvalidationReason = null
+
+export function getLastInvalidationReason() {
+  return lastInvalidationReason
+}
+
 export function storeSession(token, user) {
   localStorage.setItem(TOKEN_KEY, token)
   localStorage.setItem(USER_KEY, JSON.stringify(user))
+  lastInvalidationReason = null
+  emit(SESSION_CHANGED_EVENT, { user, reason: 'login' })
 }
 
-export function clearSession() {
+export function clearSession(reason = 'logout') {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+  emit(SESSION_CHANGED_EVENT, { user: null, reason })
 }
 
-// Attach the JWT to every request when present
+/**
+ * Clear a session that can no longer be used and tell the app exactly once.
+ *
+ * Single-flight: concurrent 401s from a page that loads several endpoints
+ * must not produce several redirects or several "session ended" notices.
+ */
+export function invalidateSession(reason = 'expired') {
+  const hadToken = Boolean(getToken())
+  if (!hadToken) return
+  lastInvalidationReason = reason
+  clearSession(reason)
+  emit(SESSION_INVALID_EVENT, { reason })
+}
+
+/** Build a classified error so every page can render the right message. */
+function sessionError(status, expiresAt = null) {
+  const error = new Error(
+    status === 'expired'
+      ? 'Your session expired. Please log in again.'
+      : 'Your session is no longer valid. Please log in again.',
+  )
+  error.kind = 'auth'
+  error.sessionStatus = status
+  error.expiresAt = expiresAt
+  error.userMessage = error.message
+  return error
+}
+
+// ------------------------------------------------------------------
+// Request: attach ONE Authorization header from the ONE stored session.
+// Never send a token that is already known to be expired or malformed.
+// ------------------------------------------------------------------
+
 api.interceptors.request.use((config) => {
+  if (isSessionEndpoint(config.url)) return config
+
   const token = getToken()
-  if (token) config.headers.Authorization = `Bearer ${token}`
+  if (!token) return config
+
+  const { status, expiresAt } = getSessionStatus(token)
+  if (status !== 'valid') {
+    invalidateSession(status)
+    return Promise.reject(sessionError(status, expiresAt))
+  }
+
+  config.headers = config.headers || {}
+  config.headers.Authorization = `Bearer ${token}`
   return config
 })
 
-// Centralised error extraction -> human-readable messages
+// ------------------------------------------------------------------
+// Response: classify every failure centrally. 401 ends the session;
+// 403 is an authorization problem and must never look like expiry.
+// ------------------------------------------------------------------
+
+// ------------------------------------------------------------------
+// Backend reachability (13.3)
+//
+// A stopped backend behind the dev proxy surfaces as a generic HTTP 500
+// with no useful body, and a restarting backend as 502/503/504. Without a
+// check the user is told "the server could not complete this request",
+// which reads like a bug. One cheap /health probe (cached briefly) lets the
+// UI say the truth: the server is not responding right now.
+// ------------------------------------------------------------------
+
+const HEALTH_PROBE_TTL_MS = 5000
+let lastHealthProbe = { at: 0, reachable: true }
+
+async function isBackendReachable() {
+  if (Date.now() - lastHealthProbe.at < HEALTH_PROBE_TTL_MS) {
+    return lastHealthProbe.reachable
+  }
+  let reachable = false
+  try {
+    await axios.get(`${baseURL}/health`, {
+      timeout: 2500,
+      headers: { Accept: 'application/json' },
+    })
+    reachable = true
+  } catch (probeError) {
+    // Any HTTP answer (even 503 / degraded) proves the server is up.
+    reachable = Boolean(probeError.response)
+  }
+  lastHealthProbe = { at: Date.now(), reachable }
+  return reachable
+}
+
+function detailMessage(response) {
+  const detail = response?.data?.detail
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail) && detail.length > 0) {
+    return detail[0]?.msg || 'Invalid input. Please check the form.'
+  }
+  return null
+}
+
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    // Already classified (rejected by the request interceptor)
+    if (error.kind) return Promise.reject(error)
+
+    const { response, config } = error
+
+    if (!response) {
+      const timedOut = error.code === 'ECONNABORTED'
+      error.kind = timedOut ? 'timeout' : 'network'
+      error.userMessage = timedOut
+        ? 'The request timed out. Please check your connection and try again.'
+        : 'Cannot reach the MediMind server. Please check your connection and try again.'
+      return Promise.reject(error)
+    }
+
+    const status = response.status
+    const detail = detailMessage(response)
+
+    if (status === 401) {
+      if (isSessionEndpoint(config?.url)) {
+        // Credential rejection: keep the session state untouched.
+        error.kind = 'credentials'
+        error.userMessage = detail || 'Invalid email or password.'
+        return Promise.reject(error)
+      }
+
+      const { status: sessionStatus } = getSessionStatus()
+      invalidateSession(sessionStatus === 'expired' ? 'expired' : 'invalid')
+      error.kind = 'auth'
+      error.sessionStatus = sessionStatus
+      error.userMessage =
+        sessionStatus === 'expired'
+          ? 'Your session expired. Please log in again.'
+          : 'Your session is no longer valid. Please log in again.'
+      return Promise.reject(error)
+    }
+
+    if (status === 403) {
+      error.kind = 'forbidden'
+      error.userMessage =
+        detail || 'You do not have permission to access this resource.'
+      return Promise.reject(error)
+    }
+
+    if (status === 404) {
+      error.kind = 'not_found'
+      error.userMessage = detail || 'The requested item could not be found.'
+      return Promise.reject(error)
+    }
+
+    if (status === 422) {
+      error.kind = 'validation'
+      error.userMessage = detail || 'Please check the information you entered.'
+      return Promise.reject(error)
+    }
+
+    if (status >= 500) {
+      const reachable = await isBackendReachable()
+
+      if (!reachable) {
+        error.kind = 'unavailable'
+        error.userMessage =
+          'MediMind is temporarily unavailable: the server is not responding. Please try again in a moment.'
+        return Promise.reject(error)
+      }
+
+      if (status === 503) {
+        // The backend answered but a dependency (usually the database) is
+        // down. Retrying later is the correct action; the session stays.
+        error.kind = 'unavailable'
+        error.userMessage =
+          detail || 'MediMind is temporarily unavailable. Please try again in a moment.'
+        return Promise.reject(error)
+      }
+
+      error.kind = 'server'
+      error.userMessage =
+        'The MediMind server could not complete this request. Please try again.'
+      return Promise.reject(error)
+    }
+
+    error.kind = 'http'
+    error.userMessage = detail || `Request failed (${status}). Please try again.`
+    return Promise.reject(error)
+  },
+)
+
+// Backwards-compatible helper: every page already renders this text.
 export function getErrorMessage(error) {
+  if (!error) return 'An unexpected error occurred.'
+  if (error.userMessage) return error.userMessage
+  if (error.kind === 'auth') return 'Your session ended. Please log in again.'
+  if (error.kind === 'forbidden') return 'You do not have permission to access this resource.'
+  if (error.kind === 'unavailable') {
+    return (
+      error.userMessage ||
+      'MediMind is temporarily unavailable. Please try again in a moment.'
+    )
+  }
+  if (error.kind === 'network' || error.request) {
+    return 'Cannot reach the MediMind server. Please check your connection and try again.'
+  }
   if (error.code === 'ECONNABORTED') {
     return 'The request timed out. Please check your connection and try again.'
   }
@@ -65,9 +323,6 @@ export function getErrorMessage(error) {
       return detail[0].msg || 'Invalid input. Please check the form.'
     }
     return `Request failed (${error.response.status}). Please try again.`
-  }
-  if (error.request) {
-    return 'Cannot reach the MediMind server. Please make sure the backend is running.'
   }
   return error.message || 'An unexpected error occurred.'
 }
@@ -90,6 +345,26 @@ export const authAPI = {
 export const symptomAPI = {
   analyze: (text) => api.post('/symptoms/analyze', { text }).then((r) => r.data),
   vocabulary: () => api.get('/symptoms/vocabulary').then((r) => r.data.symptoms),
+}
+
+// ------------------------------------------------------------------
+// MediMind 12.0 - guided assessment (staged, resumable)
+// ------------------------------------------------------------------
+export const assessmentAPI = {
+  start: (data) => api.post('/assessment/start', data).then((r) => r.data),
+  get: (sessionId) => api.get(`/assessment/${sessionId}`).then((r) => r.data),
+  answers: (sessionId, data) =>
+    api.post(`/assessment/${sessionId}/answers`, data).then((r) => r.data),
+  history: (sessionId, data) =>
+    api.post(`/assessment/${sessionId}/history`, data).then((r) => r.data),
+  linkReport: (sessionId, reportId) =>
+    api.post(`/assessment/${sessionId}/report`, { report_id: reportId }).then((r) => r.data),
+  confirmReport: (sessionId, confirmed) =>
+    api.post(`/assessment/${sessionId}/report/confirm`, { confirmed }).then((r) => r.data),
+  skipReport: (sessionId) =>
+    api.post(`/assessment/${sessionId}/report/skip`).then((r) => r.data),
+  finalize: (sessionId) =>
+    api.post(`/assessment/${sessionId}/finalize`).then((r) => r.data),
 }
 
 export const predictionAPI = {
@@ -115,7 +390,8 @@ export const reportAPI = {
   get: (id) => api.get(`/reports/${id}`).then((r) => r.data),
   generate: (predictionId) =>
     api.post('/reports/generate', { prediction_id: predictionId }).then((r) => r.data),
-  pdfUrl: (id) => `${baseURL}/reports/${id}/pdf`,
+  // Path relative to the shared API client (the JWT is attached by it).
+  pdfPath: (id) => `/reports/${id}/pdf`,
 }
 
 // ------------------------------------------------------------------
@@ -127,6 +403,10 @@ export const profileAPI = {
   update: (data) => api.put('/profile', data).then((r) => r.data),
   summary: () => api.get('/profile/summary').then((r) => r.data),
   summarySections: () => api.get('/profile/summary/sections').then((r) => r.data),
+  // MediMind 9.4 - stored health context with per-field provenance
+  healthContext: () => api.get('/profile/health-context').then((r) => r.data),
+  updateHealthContext: (data) =>
+    api.put('/profile/health-context', data).then((r) => r.data),
 }
 
 // ------------------------------------------------------------------
@@ -155,7 +435,7 @@ export const voiceAPI = {
   listMessages: (limit = 50) =>
     api.get('/voice/messages', { params: { limit } }).then((r) => r.data),
   deleteMessage: (id) => api.delete(`/voice/messages/${id}`).then((r) => r.data),
-  audioUrl: (id) => `${baseURL}/voice/messages/${id}/audio`,
+  audioPath: (id) => `/voice/messages/${id}/audio`,
   adminVoiceAnalytics: (days = 30) =>
     api.get('/voice/admin/voice-analytics', { params: { days } }).then((r) => r.data),
 }
@@ -180,7 +460,7 @@ export const medicalReportsAPI = {
     }).then((r) => r.data)
   },
   remove: (id) => api.delete(`/medical-reports/${id}`).then((r) => r.data),
-  downloadUrl: (id) => `${baseURL}/medical-reports/${id}/download`,
+  downloadPath: (id) => `/medical-reports/${id}/download`,
   compare: (id) => api.get(`/medical-reports/${id}/compare`).then((r) => r.data),
   evidence: () => api.get('/medical-reports/evidence').then((r) => r.data),
   adminAnalytics: () => api.get('/medical-reports/admin/analytics').then((r) => r.data),
@@ -253,7 +533,7 @@ export const doctorAPI = {
   setReviewStatus: (predictionId, review_status) =>
     api.put(`/doctor/predictions/${predictionId}/review`, { review_status }).then((r) => r.data),
   reportDetail: (reportId) => api.get(`/doctor/reports/${reportId}`).then((r) => r.data),
-  reportPdfUrl: (reportId) => `${baseURL}/doctor/reports/${reportId}/pdf`,
+  reportPdfPath: (reportId) => `/doctor/reports/${reportId}/pdf`,
 }
 
 // ------------------------------------------------------------------

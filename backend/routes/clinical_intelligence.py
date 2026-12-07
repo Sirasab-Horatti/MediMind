@@ -72,6 +72,18 @@ class DifferentialAssessRequest(BaseModel):
     measurements: dict | None = None
     lab_values: dict | list | None = None
     jurisdiction: str | None = Field(default=None, max_length=20)
+    # MediMind 10.0 - structured evidence. Only explicitly supplied values are
+    # used; an omitted field is missing information, never a negative finding.
+    negative_findings: list[str] | None = None
+    exposures: list[str] | None = None
+    duration_days: int | None = Field(default=None, ge=0, le=3650)
+    test_results: dict[str, str] | None = None
+    # MediMind 11.0 - patient history, medicines and pregnancy as structured
+    # evidence. Omitted values stay missing; they are never assumed absent.
+    conditions: list[str] | None = None
+    medications: list[str] | None = None
+    pregnancy: bool | None = None
+    answers: dict[str, str] | list[dict] | None = None
     # Patient history is only read for an authorized patient context.
     include_patient_history: bool = True
 
@@ -299,6 +311,14 @@ def differential_assess(
         measurements=payload.measurements,
         lab_values=lab_values,
         jurisdiction=payload.jurisdiction,
+        negative_findings=payload.negative_findings,
+        exposures=payload.exposures,
+        duration_days=payload.duration_days,
+        test_results=payload.test_results,
+        conditions=payload.conditions,
+        medications=payload.medications,
+        pregnancy=payload.pregnancy,
+        answers=payload.answers,
     )
 
     # Report-derived knowledge links are additive and clearly labelled.
@@ -318,6 +338,10 @@ def differential_assess(
             "candidate_count": len(result["possible_conditions"]),
             "red_flag_count": len(result["red_flags"]),
             "urgent": result["urgent_warning"],
+            "assessment_status": result["assessment_status"],
+            "insufficient_information": result["evidence_assessment"][
+                "insufficient_to_identify_likely_condition"],
+            "followup_questions": len(result["follow_up"]["questions"]),
             "model_available": result["model"]["available"],
             "patient_context": context_flags["patient_context"],
             "report_context": context_flags["report_context"],

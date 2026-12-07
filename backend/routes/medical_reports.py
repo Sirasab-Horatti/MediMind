@@ -254,6 +254,7 @@ def _process_report(db: Session, report: MedicalReport, data: bytes) -> None:
         # 1. Text extraction -------------------------------------------------
         try:
             text = None
+            ocr_meta = None
             if report.file_type == report_storage.PDF_MIME:
                 from specialty_analyzers.document_extraction import (
                     DocumentExtractionError,
@@ -272,17 +273,33 @@ def _process_report(db: Session, report: MedicalReport, data: bytes) -> None:
                 from specialty_analyzers.document_extraction import extract_text
                 text = extract_text(data, report.file_type)
             else:
-                # Images: stored + previewable; NO OCR in this release
-                report.extraction_status = "UNAVAILABLE"
-                report.processing_error = (
-                    "Text extraction is not available for image documents yet. "
-                    "The image is stored securely; upload a PDF or text version "
-                    "of the report for automated extraction."
-                )
-                report.status = REPORT_STATUS_UPLOADED
-                report.processing_ms = int((time.perf_counter() - started) * 1000)
-                db.commit()
-                return
+                # 13.0 - images: conservative local OCR when an engine exists.
+                # Unavailable or low-confidence OCR contributes NOTHING and
+                # says so; no value is ever inferred from a picture.
+                from backend.services import report_ocr
+
+                ocr = report_ocr.extract_image_text(data, report.file_type)
+                ocr_meta = {
+                    "engine": ocr["engine"],
+                    "available": ocr["available"],
+                    "reliable": ocr["reliable"],
+                    "confidence": ocr["confidence"],
+                    "word_count": ocr["word_count"],
+                    "reason": ocr["reason"],
+                }
+                if not (ocr["available"] and ocr["reliable"] and ocr["text"]):
+                    report.extraction_status = "UNAVAILABLE"
+                    report.processing_error = ocr["reason"]
+                    report.extracted_data = json.dumps({
+                        "document_quality": ocr_meta,
+                        "note": "No text was used from this image.",
+                    })
+                    report.status = REPORT_STATUS_UPLOADED
+                    report.processing_ms = int(
+                        (time.perf_counter() - started) * 1000)
+                    db.commit()
+                    return
+                text = ocr["text"]
 
             report.extracted_text = text
             report.extraction_status = "DONE"
@@ -299,6 +316,7 @@ def _process_report(db: Session, report: MedicalReport, data: bytes) -> None:
         classification = classify_report_type(text)
         report.extracted_data = json.dumps({
             "classification": classification,
+            "document_quality": ocr_meta,
             "note": "Structured extraction follows after specialty analysis",
         })
 
@@ -323,6 +341,8 @@ def _process_report(db: Session, report: MedicalReport, data: bytes) -> None:
         comparison = _build_comparison(db, report.user_id, report_type, extracted)
         suggestions = analyzer.generate_suggestions(extracted, analysis, comparison)
 
+        if ocr_meta:
+            extracted["_document_quality"] = ocr_meta
         report.extracted_data = json.dumps(extracted, default=str)
         report.analysis_json = json.dumps(
             {

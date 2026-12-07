@@ -5,7 +5,8 @@
  *   - /reports          -> professional report center (cards + stats + timeline)
  *   - /reports/:id      -> digital health assessment document w/ PDF download
  *
- * Backend contracts unchanged: reportAPI.list / get / pdfUrl / generate.
+ * Backend contracts unchanged: reportAPI.list / get / pdfPath / generate.
+ * Protected PDFs are fetched through the shared authenticated client.
  */
 
 import { useEffect, useState } from 'react'
@@ -24,6 +25,7 @@ import {
   IconStethoscope,
 } from '../components/Icons.jsx'
 import { getErrorMessage, reportAPI } from '../services/api'
+import { downloadProtectedDocument } from '../services/secureDownload'
 
 function formatDateTime(value) {
   if (!value) return '-'
@@ -54,6 +56,21 @@ export default function Reports() {
 function ReportList() {
   const [reports, setReports] = useState(null)
   const [error, setError] = useState(null)
+  const [fileError, setFileError] = useState(null)
+
+  // Protected PDF: fetched with the JWT by the shared client. A plain
+  // <a href> never sent the Authorization header and always returned 401.
+  async function downloadPdf(report) {
+    setFileError(null)
+    try {
+      await downloadProtectedDocument(
+        reportAPI.pdfPath(report.id),
+        `medimind_report_${report.id}.pdf`,
+      )
+    } catch (err) {
+      setFileError(getErrorMessage(err))
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -87,6 +104,8 @@ function ReportList() {
 
   return (
     <>
+      {fileError && <div className="alert alert-danger" role="alert">{fileError}</div>}
+
       {/* Stats row */}
       <section className="grid-3">
         {stats.map(({ label, value, icon: Icon, isText }) => (
@@ -149,15 +168,14 @@ function ReportList() {
                   <IconEye size={15} />
                   View Report
                 </Link>
-                <a
+                <button
+                  type="button"
                   className="btn btn-secondary btn-sm"
-                  href={reportAPI.pdfUrl(report.id)}
-                  target="_blank"
-                  rel="noreferrer"
+                  onClick={() => downloadPdf(report)}
                 >
                   <IconDownload size={15} />
                   Download PDF
-                </a>
+                </button>
               </div>
             </div>
           ))}
@@ -206,6 +224,19 @@ function ReportList() {
 function ReportDetail({ reportId, onBack }) {
   const [report, setReport] = useState(null)
   const [error, setError] = useState(null)
+  const [fileError, setFileError] = useState(null)
+
+  async function downloadPdf(current) {
+    setFileError(null)
+    try {
+      await downloadProtectedDocument(
+        reportAPI.pdfPath(current.id),
+        `medimind_report_${current.id}.pdf`,
+      )
+    } catch (err) {
+      setFileError(getErrorMessage(err))
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -240,6 +271,8 @@ function ReportDetail({ reportId, onBack }) {
         Back to reports
       </button>
 
+      {fileError && <div className="alert alert-danger" role="alert">{fileError}</div>}
+
       <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
         {/* Document header */}
         <div className="report-doc-head">
@@ -254,15 +287,14 @@ function ReportDetail({ reportId, onBack }) {
                 </p>
               </div>
             </div>
-            <a
+            <button
+              type="button"
               className="btn btn-secondary"
-              href={reportAPI.pdfUrl(report.id)}
-              target="_blank"
-              rel="noreferrer"
+              onClick={() => downloadPdf(report)}
             >
               <IconDownload size={16} />
               Download PDF
-            </a>
+            </button>
           </div>
         </div>
 

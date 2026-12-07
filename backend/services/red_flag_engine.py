@@ -24,6 +24,8 @@ Public API:
 
 from __future__ import annotations
 
+import re
+
 from backend.database.tables import JURISDICTION_GLOBAL
 
 EMERGENCY = "EMERGENCY_CARE"
@@ -295,7 +297,11 @@ RED_FLAG_RULES: list[dict] = [
         "rule_code": "RF.FEVER.NECK_STIFF",
         "condition_context": "Possible meningitis",
         "requires": [["fever"]],
-        "text_keywords": ["stiff neck", "neck stiffness", "cannot touch chin to chest"],
+        "text_keywords": [
+            "stiff neck", "neck stiffness", "neck is stiff", "chin to chest",
+            "cannot touch chin to chest", "cannot touch her chin to her chest",
+            "cannot touch his chin to his chest",
+        ],
         "severity": "critical",
         "action": EMERGENCY,
         "source_key": "who_ncd_fact_sheets",
@@ -336,6 +342,57 @@ RED_FLAG_RULES: list[dict] = [
 ]
 
 
+_NEGATORS = (
+    "no ", "not ", "without ", "denies ", "denied ", "deny ", "denial ",
+    "never ", "none ", "nil ", "negative for ", "negative history of ",
+    "no history of ", "no evidence of ", "absence of ", "absent ",
+    "free of ", "ruled out ", "isn't ", "aren't ", "don't ", "doesn't ",
+    "didn't ", "can't ", "cannot ", "hasn't ", "haven't ",
+)
+
+
+# Denials that follow the keyword ("neck stiffness denied", "chest pain
+# absent"). Bare "not" is excluded so "chest pain not radiating to the arm"
+# still counts as reported chest pain.
+_NEGATORS_AFTER = (
+    "denied", "is denied", "was denied", "absent", "is absent",
+    "not present", "negative", "no longer", "resolved", "ruled out",
+)
+
+
+def _keyword_negated(lowered: str, index: int, keyword: str) -> bool:
+    before = re.split(
+        r"[,.;!?]|\bbut\b|\bhowever\b", lowered[max(0, index - 60):index])[-1]
+    if any(negator in before for negator in _NEGATORS):
+        return True
+    after = re.split(
+        r"[,.;!?]|\bbut\b|\bhowever\b",
+        lowered[index + len(keyword):index + len(keyword) + 40])[0]
+    words = after.strip().split()
+    while words and words[0] in ("is", "was", "were", "has", "have", "been",
+                                 "currently", "now"):
+        words.pop(0)
+    return " ".join(words[:3]).startswith(_NEGATORS_AFTER)
+
+
+def _keyword_present(lowered: str, keyword: str) -> bool:
+    """True when the keyword occurs in a clause that does not negate it.
+
+    "No neck stiffness", "denies chest pain" and "neck stiffness denied" must
+    not fire an emergency, while "no vomiting but chest pain" still must.
+    Negation is judged inside the keyword's own clause, not across a comma
+    or "but".
+    """
+    start = 0
+    while True:
+        index = lowered.find(keyword, start)
+        if index == -1:
+            return False
+        if not _keyword_negated(lowered, index, keyword):
+            return True
+        start = index + 1
+
+
 def _phrase_present(report: set[str], phrase: str) -> bool:
     norm = (phrase or "").strip().lower()
     if not norm:
@@ -355,7 +412,8 @@ def _match_rule(rule: dict, report: set[str], raw_text: str, severity: str | Non
     keywords = rule.get("text_keywords")
     if keywords:
         lowered = (raw_text or "").lower()
-        keyword_hit = next((k for k in keywords if k in lowered), None)
+        keyword_hit = next(
+            (k for k in keywords if _keyword_present(lowered, k)), None)
         if keyword_hit is None:
             return None
         # A keyword-only rule fires on language alone. A rule may also require

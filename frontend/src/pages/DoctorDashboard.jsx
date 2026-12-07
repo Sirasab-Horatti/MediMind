@@ -12,7 +12,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import Loading from '../components/Loading.jsx'
 import { EmptyState, ErrorState } from '../components/States.jsx'
-import { doctorAPI, getErrorMessage, reportAPI } from '../services/api'
+import { doctorAPI, getErrorMessage } from '../services/api'
+import { downloadProtectedDocument } from '../services/secureDownload'
 import {
   IconArrowRight,
   IconBrain,
@@ -425,9 +426,20 @@ function PatientDetail({ patientId }) {
                 <div className="list-title">{r.condition || `Report #${r.id}`}</div>
                 <div className="list-sub">{formatDate(r.created_at)}</div>
               </div>
-              <a className="btn btn-secondary btn-sm" href={reportAPI.pdfUrl(r.id)} target="_blank" rel="noreferrer">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() =>
+                  // Doctor-scoped endpoint: the authorization is the
+                  // assignment check, and the JWT is attached by the client.
+                  downloadProtectedDocument(
+                    doctorAPI.reportPdfPath(r.id),
+                    `medimind_report_${r.id}.pdf`,
+                  ).catch((err) => setNotice(getErrorMessage(err)))
+                }
+              >
                 View PDF
-              </a>
+              </button>
             </div>
           ))
         )}

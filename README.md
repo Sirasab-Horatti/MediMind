@@ -69,6 +69,174 @@ architecture, API surface and safety model.
 
 ---
 
+## 🩺 What's new in 12.0 — Guided Assessment & the Strict Prediction Gate
+
+11.0 made the reasoning layer abstain. 12.0 makes the **patient-facing result**
+obey that abstention. No knowledge was added, no model was retrained, and no
+existing feature was removed. Full detail in
+**[docs/version-12.0.md](docs/version-12.0.md)**, the workflow in
+**[docs/assessment-workflow-12.0.md](docs/assessment-workflow-12.0.md)** and the
+measured scenario matrix in
+**[docs/prediction-gate-evaluation-12.0.md](docs/prediction-gate-evaluation-12.0.md)**.
+
+- **One gate decides every patient-facing condition name.**
+  `backend/services/assessment_gate.py` evaluates ten documented checks
+  (specificity, differential breadth, supporting findings, missing information,
+  contradictions, risk factors, exposures, diagnostic evidence, source quality,
+  reviewed evidence). The ML top class is not an input. A single risk factor, a
+  high symptom count and a `PENDING_REVIEW` rule can never authorize a condition.
+- **Four honest states** — `EMERGENCY`, `NEEDS_MORE_INFORMATION`,
+  `INSUFFICIENT_INFORMATION` and `POSSIBLE_CONDITION`. Only the last contains a
+  condition, and it is framed as "one condition that may be worth discussing".
+- **Five-stage guided assessment** — symptoms → up to six follow-up questions
+  (max two rounds) → optional report and history → review → assessment. Emergency
+  screening runs first and skips all ordinary questions. Skipped answers stay
+  unknown and are never treated as absent.
+- **Reports require confirmation** — extracted values, units, reference ranges
+  and recognised test results are shown verbatim and are used only after the
+  patient confirms they are theirs and relevant. Unreadable or unrecognised
+  documents contribute nothing; no value is invented.
+- **Resumable, owner-only sessions** — a new `assessment_sessions` table stores
+  stage, answers, skips, report snapshot and the final gate block. A refresh
+  resumes the same stage; another patient, a doctor or an admin gets `404`.
+- **No legacy bypass** — `/prediction/predict` still returns the model's
+  `predicted_condition` for the clinical record but marks it
+  `model_output_is_patient_facing: false`; the results page, chat assistant and
+  voice assessment render only the gated block. The results page no longer shows
+  a confidence donut, alternative model predictions or a differential list.
+- **Measured behaviour** — 8/8 gate scenarios pass with **0** candidate leaks
+  and **0** unapproved conditions; abstention on every non-specific input;
+  emergency guidance immediate with zero questions; maximum six questions in a
+  round; the single named condition is a patient-confirmed positive test.
+- **Verification** — 13 new automated scenario tests; full backend suite
+  **622 passed, 0 failed** (453 s); frontend `npm run build` succeeds.
+
+> The gate is intentionally limited by clinical review: 0 of 244 discrimination
+> rules are approved, so symptom-only patterns cannot reach
+> `POSSIBLE_CONDITION`. That is the design working, not a defect.
+
+---
+
+## 🏥 What's new in 11.0 — Clinical Database Quality & Evidence Reliability
+
+A knowledge-quality release, not a confidence release. The ML artifact is
+unchanged and unpromoted; every new clinical claim must carry provenance and
+pass the same review gate. Full detail in
+**[docs/version-11.0.md](docs/version-11.0.md)**.
+
+- **50 profiles, 39 complete** (fixed documented checklist), up from 41/9.
+  Nine new sourced profiles: measles, chickenpox, acute appendicitis, acute
+  tonsillitis, acute sinusitis, conjunctivitis, scabies, positional vertigo and
+  insomnia disorder. The 11 incomplete profiles lack only an unverified ICD-11
+  code — no code was guessed.
+- **Every one of 119 investigations is fully interpreted** with timing, positive
+  meaning, negative limitation, what a negative result does *not* mean and the
+  factors that change interpretation. Legacy rows use test-level templates;
+  curated disease-level text is never overwritten.
+- **245 discrimination rules** (up from 80), covering every profile. 244 remain
+  `PENDING_REVIEW`; 1 duplicate was retired, not deleted. **0** profiles now
+  lack a rule, an interpreted investigation or a differential.
+- **Relationship quality model** — specificity bands derived from documentation,
+  a per-link explanation with its source, and detection of duplicates,
+  contradictions and rule keys that can never fire. Live result: **0** of each.
+- **Engine 11.0** accepts history, medicines and pregnancy as structured
+  evidence, requires at least two distinct findings for a leading verdict,
+  blocks a strong claim when stored evidence conflicts, and returns pairwise
+  discrimination for the top possibilities.
+- **Follow-up 11.0** adds history/pregnancy/medicine and test questions, allows
+  at most one test question, and targets conditions through stored rules rather
+  than name matching.
+- **Separate ML evaluation** with a symptom-group split (0 shared strings):
+  active artifact macro-F1 **0.9868**, candidate **0.9826**, so the candidate is
+  **not promoted**. Calibration ECE ≈ 0.115. The dataset is synthetic; these are
+  not clinical accuracy figures. A duplicated label concept
+  (`Urinary Tract Infection` / `Urinary Infection`) is reported.
+- **Result panel** now shows assessment status (including urgent), risk and
+  exposure context, findings against, unknown information, conflicting
+  evidence, pairwise differences, investigations, sources and limitations.
+- **Review dashboard** for pending profiles/rules, outdated or unverified
+  sources, incomplete investigations, contradictions and missing relationships.
+- **Measured behaviour** — 57 authored scenarios: **21/21 abstentions, 0 unsafe
+  claims, 0 prohibited claims, 1.00 top-3, 5/5 test-supported, 4/4 emergency**.
+  The ML classifier named a condition in all 57, including every abstention.
+
+> Authored scenarios and a synthetic dataset are not clinical validation. The
+> 22 new automated tests and 57 scenarios verify specified behaviour only. The
+> database backup (`medimind_backup_pre110_20261129_000243.db`) and rollback
+> plan are documented in the release notes.
+
+---
+
+## 🧬 What's new in 10.0 — Evidence-Based Clinical Intelligence Engine
+
+MediMind no longer turns a couple of matching symptoms into a named disease.
+The 66-class ML model, its artifact and all 9.0–9.4 features are unchanged;
+what changed is how a result is interpreted. Full detail in
+**[docs/version-10.0.md](docs/version-10.0.md)**.
+
+- **Abstention is a first-class outcome** — `fever + headache` now returns
+  *"Insufficient information to identify a likely condition"*, lists
+  possibilities without claiming one, names the missing evidence and surfaces
+  the investigations a professional may consider. No probability is shown.
+- **Evidence model instead of symptom counting** — 80 structured discrimination
+  rules (`SUPPORTS` / `WEAKENS` / `EXCLUDES` / `REQUIRES_INVESTIGATION`),
+  finding-specificity weighting (a finding documented for one condition
+  outweighs one shared by twenty), exposures, duration/age bands, explicit
+  negative findings and reported test results.
+- **Review gate** — rules derived from guidance ship `PENDING_REVIEW`; they can
+  explain and prioritise questions but cannot support a leading consideration
+  until a DOCTOR with an administrator-verified credential approves them
+  (ADMIN is refused). 80 pending, 0 auto-approved.
+- **Six new sourced profiles** — malaria, chikungunya, COVID-19, acute
+  gastroenteritis, common cold, acute bronchitis — plus interpreted diagnostic
+  tests (malaria RDT/smear, dengue NS1/IgM, typhoid culture with Widal caveats,
+  COVID-19 PCR/antigen, TB Xpert, urine culture, chest X-ray) with timing and
+  explicit negative-result limitations.
+- **Smart follow-up** — emergency screening runs first (zero questions on
+  escalation), then at most six information-gain-ranked questions with cited
+  reasons; answers become structured findings and update the assessment.
+- **Measured behaviour** — 33 authored scenarios: **10/10 abstentions, 0 unsafe
+  claims, 0 prohibited claims, 1.00 top-3, 4/4 test-supported**, emergency
+  3/3. The ML classifier named a condition in all 33, including every
+  abstention case — which is why its top class is no longer a verdict.
+
+> These are authored reference scenarios, not real patient data, and not a
+> clinical validation. Remaining gaps (32 incomplete profiles, 87 investigations
+> without interpretation, 18 sources older than five years) are listed in the
+> release notes rather than smoothed over.
+
+---
+
+## 🔬 What's new in 9.4 — Clinical Reliability & Readiness Audit
+
+An evaluation and safety-hardening release. The ML prediction algorithm is
+unchanged and all 9.0–9.3 features are preserved. Full evidence in
+**[docs/version-9.4.md](docs/version-9.4.md)**.
+
+- **Leakage-controlled prediction audit** — grouped 60/20/20 split so an
+  identical symptom set never crosses splits. Held-out results: **0.977
+  accuracy, 0.976 macro-F1, 0.999 top-3**, 80 errors / 3,483 rows. The old
+  random split overstated accuracy by 0.32 points; no model is promoted.
+- **Red-flag evaluation** — 54 fixed scenarios (22 emergency, 8 urgent, 24
+  controls): **100% emergency sensitivity**, 0% undertriage, 93.3% overall
+  sensitivity, 100% specificity. Two urgent gaps are documented, not hidden;
+  a stiff-neck phrasing gap was found and fixed.
+- **Patient context reuse** — stored allergies, conditions and medicines (plus
+  active medical history) are reused automatically, with per-field provenance.
+  Patients can review/update them in the Profile page; missing information is
+  reported and never assumed.
+- **Clinical reviewer qualification** — only a DOCTOR with an
+  administrator-verified credential may approve medicine content. ADMIN
+  permissions are explicitly not clinical authority; unreviewed entries stay
+  hidden from patients.
+- **Clinical knowledge audit** — reproducible provenance/quality report over
+  51 sources, 35 diseases / 223 symptom mappings and both medicine entries:
+  0 HIGH, 2 MEDIUM, 3 LOW findings, with every affected row listed.
+- **End-to-end and readiness checks** — full workflow tests, DB backup/restore
+  and migration idempotency checks, model latency measurement.
+
+---
+
 ## 🧠 What's new in 9.3 — Clinical Validation & Personalized Guidance
 
 An incremental refinement of 9.2; the ML prediction algorithm is unchanged.

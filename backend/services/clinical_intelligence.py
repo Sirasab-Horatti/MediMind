@@ -30,11 +30,13 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from backend.database.tables import (
+    CHARACTERISTIC_SIGNIFICANCES,
     ClinicalReferenceRange,
     ClinicalSource,
     Disease,
     DiseaseDifferential,
     DiseaseFinding,
+    DiseaseProfileSection,
     DiseaseRiskFactor,
     DiseaseSymptom,
     DiseaseTest,
@@ -42,14 +44,22 @@ from backend.database.tables import (
     REL_COMMON,
     REL_POSSIBLE,
     REL_RED_FLAG,
+    SIGNIFICANCE_ASSOCIATED,
+    SIGNIFICANCE_CHARACTERISTIC,
+    SIGNIFICANCE_COMMON,
+    SIGNIFICANCE_CONTRADICTING,
+    SIGNIFICANCE_HIGHLY_DISCRIMINATING,
+    SIGNIFICANCE_POSSIBLE,
 )
 from backend.services import clinical_recommendation_engine as recommendation_engine
+from backend.services import evidence_reasoning
+from backend.services import followup_engine
 from backend.services import red_flag_engine
 from backend.services.source_governance import resolve_jurisdiction
 from nlp.symptom_normalizer import normalize_symptoms
 from nlp.symptom_extractor import extract_symptoms
 
-ENGINE_VERSION = "clinical-intelligence-9.1"
+ENGINE_VERSION = "clinical-intelligence-13.8"
 
 # Dataset label -> canonical disease name. Only mappings that are truly the
 # same concept are listed; anything else is resolved through aliases or left
@@ -77,13 +87,34 @@ DATASET_LABEL_MAP = {
     "irritable bowel syndrome": "Irritable bowel syndrome",
     "copd": "Chronic obstructive pulmonary disease",
     "gerd": "Gastro-oesophageal reflux disease",
+    # 11.0 profiles whose ML label is a shorter form of the canonical name.
+    "appendicitis": "Acute appendicitis",
+    "sinusitis": "Acute sinusitis",
+    "tonsillitis": "Acute tonsillitis",
+    "insomnia": "Insomnia disorder",
+    "vertigo": "Benign paroxysmal positional vertigo",
 }
 
+# Ordinal contribution of a documented relationship to knowledge relevance.
+# This is NOT a probability: it expresses how characteristic the feature is for
+# the condition in the curated profile. It follows the clinical-significance
+# vocabulary (highly discriminating > characteristic > common > associated >
+# possible), which is reviewed row by row. The 13.8 relationship metadata is
+# preferred when present; the legacy relationship type is the fallback.
 _RELATION_WEIGHT = {
     REL_RED_FLAG: 1.0,
     REL_COMMON: 0.9,
     REL_ASSOCIATED: 0.55,
     REL_POSSIBLE: 0.3,
+}
+
+_SIGNIFICANCE_WEIGHT = {
+    SIGNIFICANCE_HIGHLY_DISCRIMINATING: 1.0,
+    SIGNIFICANCE_CHARACTERISTIC: 0.9,
+    SIGNIFICANCE_COMMON: 0.8,
+    SIGNIFICANCE_ASSOCIATED: 0.55,
+    SIGNIFICANCE_POSSIBLE: 0.3,
+    SIGNIFICANCE_CONTRADICTING: 0.0,
 }
 
 _STOPWORDS = {
@@ -342,9 +373,14 @@ def _lab_matches(db: Session, disease: Disease, lab_values: dict,
         if code not in lab_values:
             continue
         entry = lab_values[code]
+        explicit = None
         if isinstance(entry, dict):
             value = entry.get("value")
             unit = entry.get("unit")
+            explicit = entry.get("abnormal")
+            if explicit is None and str(entry.get("flag") or "").strip():
+                flag = str(entry.get("flag")).strip().lower()
+                explicit = flag in ("h", "high", "abnormal", "positive", "critical")
         else:
             value, unit = entry, None
         match = {
@@ -352,13 +388,24 @@ def _lab_matches(db: Session, disease: Disease, lab_values: dict,
             "parameter_code": code,
             "value": value,
             "unit": unit,
+            "abnormal": None,
         }
         try:
             numeric = float(value)
         except (TypeError, ValueError):
             numeric = None
         if numeric is not None:
-            match["reference"] = _reference_status(db, code, numeric, unit, age, sex)
+            reference = _reference_status(db, code, numeric, unit, age, sex)
+            match["reference"] = reference
+            status = reference.get("status")
+            if status == "above_stored_band":
+                match["abnormal"] = True
+            elif status == "below_stored_band":
+                match["abnormal"] = True
+            elif status == "within_stored_band":
+                match["abnormal"] = False
+        if explicit is not None:
+            match["abnormal"] = bool(explicit)
         matches.append(match)
     return matches
 
@@ -376,6 +423,8 @@ def _normalize_labs(lab_values) -> dict:
                 normalized[item["parameter_code"]] = {
                     "value": item.get("value"),
                     "unit": item.get("unit"),
+                    "abnormal": item.get("abnormal"),
+                    "flag": item.get("flag"),
                 }
     return normalized
 
@@ -408,12 +457,22 @@ def _knowledge_candidates(db: Session, symptoms: list[str]) -> dict[int, dict]:
             "symptom": link.symptom_name,
             "relationship_type": link.relationship_type,
             "evidence_level": link.evidence_level,
+            "clinical_significance": link.clinical_significance,
+            "stage": link.stage,
+            "review_status": link.review_status,
         })
-        entry["weight_sum"] += _RELATION_WEIGHT.get(link.relationship_type, 0.25)
+        significance = (link.clinical_significance or "").upper()
+        if (link.direction or "").upper() == "WEAKENS":
+            continue  # curated contradiction, never counted as support
+        entry["weight_sum"] += (
+            _SIGNIFICANCE_WEIGHT.get(significance)
+            or _RELATION_WEIGHT.get(link.relationship_type, 0.25))
         if source is not None:
             entry["sources"].setdefault(source.source_key, _source_brief(source))
 
     for disease_id, entry in candidates.items():
+        if not entry["matched"]:
+            continue
         total = db.query(DiseaseSymptom).filter(
             DiseaseSymptom.disease_id == disease_id).count() or 1
         coverage = entry["weight_sum"] / total
@@ -438,11 +497,37 @@ def _disease_brief(disease: Disease) -> dict:
 def _missing_common_symptoms(db: Session, disease: Disease,
                              reported: set[str], limit: int = 4) -> list[str]:
     rows = db.query(DiseaseSymptom).filter(
-        DiseaseSymptom.disease_id == disease.id,
-        DiseaseSymptom.relationship_type.in_([REL_COMMON, REL_RED_FLAG]),
-    ).all()
-    missing = [row.symptom_name for row in rows if row.symptom_name not in reported]
+        DiseaseSymptom.disease_id == disease.id).all()
+    missing = [
+        row.symptom_name for row in rows
+        if row.symptom_name not in reported
+        and (row.direction or "").upper() != "WEAKENS"
+        and (
+            row.relationship_type in (REL_COMMON, REL_RED_FLAG)
+            or (row.clinical_significance or "").upper()
+            in CHARACTERISTIC_SIGNIFICANCES
+        )
+    ]
     return missing[:limit]
+
+
+def _profile_sections(db: Session, disease: Disease) -> dict:
+    """The curated narrative sections for one condition (read-only).
+
+    Only sections that exist are returned; a missing section is a documented
+    gap in the profile, not an empty claim.
+    """
+    rows = db.query(DiseaseProfileSection).filter(
+        DiseaseProfileSection.disease_id == disease.id).all()
+    output = {}
+    for row in rows:
+        if (row.review_status or "").upper() in ("REJECTED", "RETIRED"):
+            continue
+        try:
+            output[row.section_key] = json.loads(row.content_json or "{}")
+        except (TypeError, ValueError):
+            continue
+    return output
 
 
 def _tests_for(db: Session, disease: Disease, limit: int = 4) -> list[dict]:
@@ -489,14 +574,47 @@ def assess(
     measurements: dict | None = None,
     lab_values=None,
     jurisdiction: str | None = None,
+    negative_findings=None,
+    exposures=None,
+    duration_days: int | None = None,
+    test_results: dict | None = None,
+    conditions=None,
+    medications=None,
+    pregnancy: bool | None = None,
+    answers=None,
+    extra_context: dict | None = None,
 ) -> dict:
-    """Run the full context-aware differential assessment."""
+    """Run the full context-aware differential assessment.
+
+    MediMind 10.0 adds structured evidence (explicit negatives, exposures,
+    duration, reported test results and follow-up answers) on top of the
+    existing ranking. When the evidence cannot distinguish between
+    conditions, the result says so instead of naming one.
+    """
     jurisdiction = resolve_jurisdiction(jurisdiction)
+
+    # 0. Structured follow-up answers become structured findings.
+    answered_ids: list[str] = []
+    answer_inputs = None
+    if answers:
+        answer_inputs = followup_engine.apply_answers(answers)
+        answered_ids = list(answer_inputs["applied"])
+        canonical_symptoms = list(canonical_symptoms or []) + answer_inputs["symptoms"]
+        negative_findings = list(negative_findings or []) + answer_inputs["negative_findings"]
+        exposures = list(exposures or []) + answer_inputs["exposures"]
+        conditions = list(conditions or []) + answer_inputs.get("conditions", [])
+        medications = list(medications or []) + answer_inputs.get("medications", [])
+        test_results = {**(test_results or {}), **answer_inputs["test_results"]}
+        if duration_days is None:
+            duration_days = answer_inputs["duration_days"]
+
+    if duration_days is None:
+        duration_days = evidence_reasoning.parse_duration_days(duration)
 
     # 1. Recognition (original text preserved; variants/typos/multilingual)
     recognition = normalize_symptoms(text or "", language)
     symptoms = list(dict.fromkeys(
-        [_lower(s) for s in (canonical_symptoms or []) if s]
+        [evidence_reasoning.canonical_symptom(s) for s in (canonical_symptoms or []) if s]
         + recognition["recognized"]
         + extract_symptoms(recognition["canonicalized_text"] or "")
     ))
@@ -507,6 +625,8 @@ def assess(
         _as_text(medical_history),
         _as_text(family_history),
         _as_text(existing_conditions),
+        _as_text(conditions),
+        _as_text(exposures),
     ])
     labs = _normalize_labs(lab_values)
 
@@ -545,10 +665,21 @@ def assess(
             combined = 0.75 * base + 0.25 * context_support
         supporting = [item["symptom"] for item in entry["matched"]]
         relation_types = sorted({item["relationship_type"] for item in entry["matched"]})
+        significance = sorted({
+            item["clinical_significance"] for item in entry["matched"]
+            if item.get("clinical_significance")
+        })
+        stages = sorted({
+            item["stage"] for item in entry["matched"] if item.get("stage")
+        })
+        sections = _profile_sections(db, disease)
         condition_rows.append({
             **_disease_brief(disease),
             "supporting_symptoms": supporting,
             "relationship_types": relation_types,
+            "relationship_significance": significance,
+            "documented_stages": stages,
+            "profile_sections": sections,
             "knowledge_relevance": base,
             "context_support": round(context_support, 3),
             "model_confidence": ml_confidence,
@@ -562,6 +693,9 @@ def assess(
                 "Reported symptoms match documented "
                 + "/".join(relation_types).lower()
                 + " features: " + ", ".join(supporting) + "."
+                + (" Highest documented significance: "
+                   + ", ".join(significance[:2]).lower() + "."
+                   if significance else "")
                 + (" Patient context adds documented risk-factor or laboratory support."
                    if context_support else "")
                 + (" The ML model also ranked this condition highly."
@@ -615,6 +749,19 @@ def assess(
     assessment_block = recommendation_result["assessment"]
     red_flags = list(assessment_block.get("red_flags") or [])
     combo_flags = red_flag_engine.evaluate(symptoms, text, severity)
+    if answer_inputs and answer_inputs.get("escalate"):
+        combo_flags = list(combo_flags) + [{
+            "rule_code": "RF.FOLLOWUP.ESCALATION",
+            "symptom": answer_inputs["symptoms"][-1]
+            if answer_inputs["symptoms"] else "reported warning sign",
+            "severity": "critical",
+            "action": "EMERGENCY_CARE",
+            "message": (
+                "A follow-up answer describes a warning sign. Do not wait - seek "
+                "urgent or emergency professional care now (India: 108)."
+            ),
+            "source": "follow-up safety screen",
+        }]
     existing_actions = {(f.get("symptom"), f.get("action")) for f in red_flags}
     for flag in combo_flags:
         if (flag.get("symptom"), flag.get("action")) in existing_actions:
@@ -665,6 +812,64 @@ def assess(
             "why": "No recognized concept means the knowledge ranking is empty, not reassuring.",
         })
 
+    # 5b. MediMind 10.0 - structured evidence reasoning + abstention.
+    # 13.7: documented laboratory values that match a disease finding are
+    # passed as explicit evidence. An abnormal value can corroborate; a value
+    # inside the stored band becomes a contradiction, never support.
+    lab_evidence: dict[int, list[dict]] = {}
+    for row in condition_rows:
+        findings = row.get("documented_lab_findings") or []
+        if findings:
+            lab_evidence[row["disease_id"]] = findings
+
+    evidence_assessment = evidence_reasoning.reason(
+        db,
+        symptoms=symptoms,
+        lab_evidence=lab_evidence,
+        negative_findings=negative_findings,
+        age=age,
+        sex=sex,
+        duration_days=duration_days,
+        severity=severity,
+        exposures=exposures,
+        test_results=test_results,
+        conditions=list(conditions or []) + (
+            list(existing_conditions)
+            if isinstance(existing_conditions, (list, tuple)) else []
+        ),
+        medications=medications,
+        pregnancy=pregnancy,
+    )
+    evidence_internal = evidence_assessment.pop("_internal", {})
+    follow_up = followup_engine.select_questions(
+        db,
+        symptoms=symptoms,
+        text=text,
+        severity=severity,
+        candidates=evidence_internal.get("candidates") or [],
+        answered=answered_ids,
+        age=age,
+        sex=sex,
+        duration_known=duration_days is not None,
+    )
+
+    # 13.0 - workflow context (allergies, previous diagnoses, prior reports,
+    # report usage) is attached to the evidence context so the gate can show
+    # exactly what was used. It never adds clinical evidence by itself.
+    if extra_context:
+        evidence_assessment.setdefault("context_used", {}).update(extra_context)
+
+    # Merge the 9.1 context ranking's documented risk-factor matches into the
+    # evidence candidates. This is stored knowledge, not an inference.
+    risk_by_disease = {
+        row["disease_id"]: row.get("matched_risk_factors") or []
+        for row in condition_rows
+    }
+    for candidate in evidence_assessment.get("possible_conditions", []):
+        candidate["matched_risk_factors"] = risk_by_disease.get(
+            candidate["disease_id"], [])
+        candidate["exposure_history"] = list(exposures or [])
+
     # 6. Recommendations/evidence from the existing safe-category engine
     recommendations = assessment_block.get("recommendations") or []
     evidence = assessment_block.get("evidence") or {}
@@ -705,15 +910,35 @@ def assess(
             "age": age,
             "sex": sex,
             "duration": duration,
+            "duration_days": duration_days,
             "severity": severity,
+            "exposures": list(exposures or []),
+            "explicit_negative_findings": list(negative_findings or []),
+            "test_results_reported": sorted((test_results or {}).keys()),
             "medical_history_provided": bool(_as_text(medical_history)),
             "family_history_provided": bool(_as_text(family_history)),
             "existing_conditions_provided": bool(_as_text(existing_conditions)),
             "measurements_provided": bool(measurements),
+            "conditions_reported": list(conditions or []),
+            "medications_reported": list(medications or []),
+            "pregnancy_provided": pregnancy is not None,
             "lab_values_provided": sorted(labs.keys()),
             "note": "Only explicitly supplied context is used; nothing is imputed.",
         },
+        "assessment_status": evidence_assessment["status"],
+        "interface_status": (
+            "URGENT_MEDICAL_ATTENTION" if urgent else evidence_assessment["status"]
+        ),
+        "evidence_assessment": evidence_assessment,
+        "follow_up": follow_up,
+        "follow_up_answers_applied": answered_ids,
         "model": {
+            "top_match_used_for_verdict": False,
+            "top_match_note": (
+                "The model's highest-ranked class is retained for evaluation and is "
+                "never converted into a named condition. The verdict above comes "
+                "from structured evidence only."
+            ),
             "available": bool(ml),
             "model_name": (_load_model() or {}).get("name"),
             "trained_at": (_load_model() or {}).get("trained_at"),

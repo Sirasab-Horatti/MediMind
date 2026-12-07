@@ -103,3 +103,30 @@ cd frontend && npm run build
   acknowledges/resolves.
 * Audit log search/filter/pagination works with real events.
 * Responsive at 375 / 768 / 1024 / 1440 px with no horizontal overflow.
+
+## 6. MediMind 9.4 audit and safety tests
+
+New reproducible evaluation scripts (not part of pytest, but required before a
+release claim):
+
+```bash
+venv/Scripts/python.exe ml/prediction_audit.py
+venv/Scripts/python.exe ml/red_flag_audit.py
+venv/Scripts/python.exe tools/clinical_knowledge_audit_94.py
+venv/Scripts/python.exe tools/readiness_check_94.py
+```
+
+New test modules:
+
+| File | Covers |
+|---|---|
+| `tests/test_prediction_audit_94.py` | grouped split/leakage invariants, report consistency |
+| `tests/test_red_flag_evaluation_94.py` | corpus metrics, 100% emergency sensitivity, no false alarms, documented gaps, stiff-neck phrasing |
+| `tests/test_patient_context_94.py` | missing-field honesty, review/update, medical-history fallback, implicit self-context, cross-account isolation, 403 for unassigned doctor |
+| `tests/test_clinical_reviewer_94.py` | ADMIN cannot approve, unverified doctor cannot approve, verified doctor can, roster/revoke/audit, pending hidden |
+| `tests/test_knowledge_audit_94.py` | audit authorization, structure, counts match DB, no patient data leaked |
+| `tests/test_e2e_94.py` | normal, emergency, incomplete and unusual workflows end to end |
+
+The 9.3 admin-approval test was updated (not weakened) to assert the new
+policy: an administrator receives 403 on approval, while a verified doctor's
+approval and an administrator's safety retirement are both exercised.

@@ -985,6 +985,30 @@ def admin_conflicts(
     }
 
 
+@admin_router.get("/quality-audit")
+def admin_quality_audit(
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """MediMind 9.4: provenance/quality audit of the clinical knowledge base.
+
+    Read-only. Returns counts and the affected rows, never a composite score.
+    """
+    from backend.services import clinical_knowledge_audit
+
+    report = clinical_knowledge_audit.run(db, admin=admin)
+    audit.record_audit(
+        db, action=audit.ACTION_ADMIN_ACTION, user=admin,
+        resource_type="clinical_knowledge_audit",
+        metadata={
+            "high": report["high_severity_count"],
+            "medium": report["medium_severity_count"],
+            "low": report["low_severity_count"],
+        },
+    )
+    return report
+
+
 @admin_router.post("/maintenance/refresh")
 def admin_maintenance_refresh(
     db: Session = Depends(get_db),

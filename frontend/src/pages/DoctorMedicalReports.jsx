@@ -198,13 +198,13 @@ export default function DoctorMedicalReports() {
         <div className="card" style={{ marginTop: 14 }}>
           <div className="card-head"><h2><IconFileText size={18} /> Original document</h2></div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => downloadProtectedDocument(medicalReportsAPI.downloadUrl(detail.id), detail.file_name)}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => downloadProtectedDocument(medicalReportsAPI.downloadPath(detail.id), detail.file_name)}>
               <IconDownload size={14} /> Download
             </button>
           </div>
           <div style={{ marginTop: 10 }}>
             {detail.file_type !== 'text/plain' ? (
-              <AuthenticatedPreview url={`${medicalReportsAPI.downloadUrl(detail.id)}?inline=1`} fileType={detail.file_type} />
+              <AuthenticatedPreview url={`${medicalReportsAPI.downloadPath(detail.id)}?inline=1`} fileType={detail.file_type} />
             ) : (
               <pre className="small" style={{ background: 'var(--bg, #f8fafc)', padding: 14, borderRadius: 10, overflow: 'auto', maxHeight: 380 }}>
                 {detail.extracted_text || 'Stored text document.'}

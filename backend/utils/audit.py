@@ -68,6 +68,14 @@ ACTION_PATIENT_CONTEXT_USED = "patient_context_used"
 ACTION_DOCTOR_REVIEWED = "doctor_reviewed"
 ACTION_POPULATION_STATS_VIEWED = "population_stats_viewed"
 
+# MediMind 12.0 - guided assessment trail (metadata only, never answers)
+ACTION_ASSESSMENT_STARTED = "assessment_started"
+ACTION_ASSESSMENT_STAGE_COMPLETED = "assessment_stage_completed"
+ACTION_ASSESSMENT_HISTORY_SAVED = "assessment_history_saved"
+ACTION_ASSESSMENT_REPORT_LINKED = "assessment_report_linked"
+ACTION_ASSESSMENT_REPORT_CONFIRMED = "assessment_report_confirmed"
+ACTION_ASSESSMENT_FINALIZED = "assessment_finalized"
+
 # MediMind 9.1 - differential assessment / report-knowledge linkage
 ACTION_DIFFERENTIAL_ASSESSED = "differential_assessed"
 ACTION_REPORT_KNOWLEDGE_LINKED = "report_knowledge_linked"
@@ -79,6 +87,14 @@ ACTION_MEDICINE_DRAFT_CREATED = "medicine_draft_created"
 ACTION_MEDICINE_UPDATED = "medicine_updated"
 ACTION_MEDICINE_SUBMITTED = "medicine_submitted_for_review"
 ACTION_MEDICINE_REVIEWED = "medicine_reviewed"
+
+# MediMind 9.4 - clinical reviewer qualification (operational, not clinical)
+ACTION_CLINICAL_REVIEWER_VERIFIED = "clinical_reviewer_verified"
+ACTION_CLINICAL_REVIEWER_REVOKED = "clinical_reviewer_revoked"
+
+# MediMind 10.0 - evidence rule / disease profile review decisions
+ACTION_CLINICAL_RULE_REVIEWED = "clinical_rule_reviewed"
+ACTION_DISEASE_PROFILE_REVIEWED = "disease_profile_reviewed"
 
 # Blocklist: metadata keys that must never be persisted in an audit log
 _FORBIDDEN_KEYS = {"password", "token", "access_token", "secret", "authorization", "jwt"}

@@ -16,7 +16,7 @@
  */
 
 import { lazy, Suspense } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import AppLayout from './components/AppLayout.jsx'
 import { EmptyState, LoadingState } from './components/States.jsx'
 import { useAuth } from './context/AuthContext.jsx'
@@ -54,6 +54,7 @@ const MedicalReports = lazy(() => import('./pages/MedicalReports.jsx'))
 const MedicalReportDetail = lazy(() => import('./pages/MedicalReportDetail.jsx'))
 const CardiacDashboard = lazy(() => import('./pages/CardiacDashboard.jsx'))
 const DoctorMedicalReports = lazy(() => import('./pages/DoctorMedicalReports.jsx'))
+const ClinicalReview = lazy(() => import('./pages/ClinicalReview.jsx'))
 const AdminReportAnalytics = lazy(() => import('./pages/AdminReportAnalytics.jsx'))
 // 6.5 AI reliability
 const AdminAIHealth = lazy(() => import('./pages/AdminAIHealth.jsx'))
@@ -68,9 +69,33 @@ const AdminClinicalKnowledge = lazy(() => import('./pages/AdminClinicalKnowledge
 const DiabetesDashboard = lazy(() => import('./pages/DiabetesDashboard.jsx'))
 const DiabetesKnowledge = lazy(() => import('./pages/DiabetesKnowledge.jsx'))
 
+/** Shown while the stored session is validated, so no page renders with a dead token. */
+function FullScreenLoader({ label = 'Restoring your session…' }) {
+  return (
+    <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)' }}>
+      <LoadingState label={label} />
+    </div>
+  )
+}
+
 function ProtectedRoute({ children, allow }) {
-  const { user, role } = useAuth()
-  if (!user) return <Navigate to="/login" replace />
+  const { user, role, ready, sessionReason } = useAuth()
+  const location = useLocation()
+
+  // Wait for the session check: rendering a page with an expired token is
+  // what produced "Could not load … / session expired" on every screen.
+  if (!ready) return <FullScreenLoader />
+
+  if (!user) {
+    return (
+      <Navigate
+        to="/login"
+        replace
+        state={{ from: `${location.pathname}${location.search || ''}`, reason: sessionReason }}
+      />
+    )
+  }
+
   if (allow && !allow.includes(role)) {
     return (
       <AppLayout>
@@ -89,15 +114,19 @@ function ProtectedRoute({ children, allow }) {
 }
 
 function PublicRoute({ children }) {
-  const { user } = useAuth()
+  const { user, ready } = useAuth()
+  if (!ready) return <FullScreenLoader label="Loading MediMind…" />
   if (user) return <Navigate to="/" replace />
   return children
 }
 
 /** `/` lands every role on its own workspace. */
 function RoleHome() {
-  const { user, role } = useAuth()
-  if (!user) return <Navigate to="/login" replace />
+  const { user, role, ready, sessionReason } = useAuth()
+  if (!ready) return <FullScreenLoader />
+  if (!user) {
+    return <Navigate to="/login" replace state={{ from: '/', reason: sessionReason }} />
+  }
   if (role === 'ADMIN') return <Navigate to="/admin" replace />
   if (role === 'DOCTOR') return <Navigate to="/doctor" replace />
   return <AppLayout><Dashboard /></AppLayout>
@@ -106,11 +135,7 @@ function RoleHome() {
 export default function App() {
   return (
     <Suspense
-      fallback={
-        <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)' }}>
-          <LoadingState label="Loading MediMind…" />
-        </div>
-      }
+      fallback={<FullScreenLoader label="Loading MediMind…" />}
     >
       <Routes>
         <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
@@ -147,6 +172,7 @@ export default function App() {
         <Route path="/doctor/patients" element={<ProtectedRoute allow={['DOCTOR', 'ADMIN']}><DoctorDashboard /></ProtectedRoute>} />
         <Route path="/doctor/patients/:id" element={<ProtectedRoute allow={['DOCTOR', 'ADMIN']}><DoctorDashboard /></ProtectedRoute>} />
         <Route path="/doctor/medical-reports" element={<ProtectedRoute allow={['DOCTOR', 'ADMIN']}><DoctorMedicalReports /></ProtectedRoute>} />
+        <Route path="/doctor/clinical-review" element={<ProtectedRoute allow={['DOCTOR', 'ADMIN']}><ClinicalReview /></ProtectedRoute>} />
 
         {/* Admin console (backend enforces ADMIN on every endpoint) */}
         <Route path="/admin" element={<ProtectedRoute allow={['ADMIN']}><AdminDashboard /></ProtectedRoute>} />

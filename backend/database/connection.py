@@ -67,12 +67,26 @@ class Base(DeclarativeBase):
 
 
 def get_db():
-    """FastAPI dependency yielding a database session per request."""
+    """FastAPI dependency yielding a database session per request.
+
+    13.3: a request that raises after partial writes must not leave an open
+    transaction holding SQLite/PostgreSQL locks. Roll back before closing,
+    then always close so the connection returns to the pool.
+    """
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:  # the connection may already be unusable
+            pass
+        raise
     finally:
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            pass
 
 
 def init_db() -> None:
@@ -124,6 +138,42 @@ def init_db() -> None:
             changed = sum(counts.values())
             if changed:
                 print(f"MediMind 9.1 disease knowledge expansion: {counts}")
+
+        # MediMind 10.0: evidence-based clinical intelligence batch. Adds
+        # official febrile/respiratory/diarrhoeal sources, six new disease
+        # profiles, structured discrimination rules (PENDING_REVIEW) and
+        # diagnostic-test interpretation detail. Additive and idempotent.
+        from backend.database.clinical_seed_10 import seed_clinical_intelligence_10
+
+        with SessionLocal() as db:
+            counts = seed_clinical_intelligence_10(db)
+            changed = sum(counts.values())
+            if changed:
+                print(f"MediMind 10.0 evidence knowledge seed: {counts}")
+
+        # MediMind 11.0: knowledge-quality and coverage batch. Adds nine
+        # URL-verified official sources, nine profiles, test interpretation
+        # for legacy investigations, rules for previously rule-less profiles
+        # and verified ICD-11 backfill. Additive and idempotent.
+        from backend.database.clinical_seed_11 import seed_clinical_intelligence_11
+
+        with SessionLocal() as db:
+            counts = seed_clinical_intelligence_11(db)
+            changed = sum(counts.values())
+            if changed:
+                print(f"MediMind 11.0 knowledge quality seed: {counts}")
+
+        # MediMind 13.8: comprehensive symptom-disease knowledge expansion.
+        # 26 additional profiles, structured relationship metadata and the
+        # six narrative profile sections. Every new row is PENDING_REVIEW; no
+        # profile, rule or source is approved automatically.
+        from backend.database.clinical_seed_13_8 import seed_clinical_intelligence_13_8
+
+        with SessionLocal() as db:
+            counts = seed_clinical_intelligence_13_8(db)
+            changed = sum(counts.values())
+            if changed:
+                print(f"MediMind 13.8 disease knowledge expansion: {counts}")
 
         # MediMind 9.2: safe medicine & healthcare guidance. Five supported
         # conditions, sourced non-medicine advice and two generic medicine

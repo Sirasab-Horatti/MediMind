@@ -1,18 +1,34 @@
 """
 MediMind backend - profile routes.
 
-    GET /profile   - current user's profile
-    PUT /profile   - update editable profile fields
+    GET /profile                 - current user's profile
+    PUT /profile                 - update editable profile fields
+    GET /profile/health-context  - stored health context + provenance (9.4)
+    PUT /profile/health-context  - review/update stored health context (9.4)
+
+The health-context endpoints only ever touch the CALLER's own record; there
+is no patient id in the path, so one account cannot edit another's data.
 """
 
 from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from backend.database.connection import get_db
-from backend.database.tables import Prediction, Report, SymptomRecord, User
-from backend.models.user import ProfileUpdate, UserOut
+from backend.database.tables import (
+    PatientProfile,
+    Prediction,
+    Report,
+    SymptomRecord,
+    User,
+)
+from backend.models.user import HealthContextUpdate, ProfileUpdate, UserOut
+from backend.services.patient_context import PROFILE_COLUMN, collect_patient_context
+from backend.utils import audit
 from backend.utils.authentication import require_user
 
 router = APIRouter(tags=["Profile"])
@@ -56,6 +72,59 @@ def update_profile(
     db.commit()
     db.refresh(current_user)
     return UserOut.model_validate(current_user)
+
+
+@router.get("/profile/health-context")
+def get_health_context(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_user),
+):
+    """Return the caller's stored health context with per-field provenance.
+
+    Missing fields are listed explicitly (never defaulted or inferred), so
+    the patient can review and complete them before an assessment.
+    """
+    return collect_patient_context(db, current_user.id)
+
+
+@router.put("/profile/health-context")
+def update_health_context(
+    payload: HealthContextUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_user),
+):
+    """Update only the fields the patient explicitly sends."""
+    profile = db.query(PatientProfile).filter(
+        PatientProfile.user_id == current_user.id,
+        PatientProfile.deleted_at.is_(None),
+    ).first()
+    if profile is None:
+        profile = PatientProfile(user_id=current_user.id)
+        db.add(profile)
+
+    updated_fields: list[str] = []
+    if payload.age is not None:
+        current_user.age = payload.age
+        updated_fields.append("age")
+    if payload.sex is not None:
+        profile.sex = payload.sex.strip() or None
+        updated_fields.append("sex")
+    for field_name in ("allergies", "existing_conditions", "current_medications"):
+        value = getattr(payload, field_name)
+        if value is None:
+            continue
+        setattr(profile, PROFILE_COLUMN[field_name], json.dumps(value))
+        updated_fields.append(field_name)
+
+    profile.updated_at = datetime.now(timezone.utc)
+    audit.record_audit(
+        db, action=audit.ACTION_PROFILE_UPDATE, user=current_user,
+        resource_type="patient_health_context", resource_id=current_user.id,
+        metadata={"updated_fields": updated_fields, "self_service": True},
+        commit=False,
+    )
+    db.commit()
+    return collect_patient_context(db, current_user.id)
 
 
 @router.get("/profile/summary")

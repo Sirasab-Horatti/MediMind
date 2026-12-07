@@ -277,15 +277,18 @@ export default function Dashboard() {
               <div className="detected-panel" style={{ margin: '0 0 14px' }}>
                 <div className="detected-head">
                   <IconBrain size={15} />
-                  Latest prediction
+                  Latest assessment
                 </div>
                 <div className="flex-between">
                   <div>
+                    <div className="small muted">Possible condition</div>
                     <div style={{ fontSize: 19, fontWeight: 750 }}>{latest.predicted_condition}</div>
                     <div className="small muted">{formatDate(latest.created_at)}</div>
                   </div>
-                  <span className="badge badge-teal" style={{ fontSize: 14, padding: '5px 13px' }}>
-                    {latest.confidence != null ? `${(latest.confidence * 100).toFixed(1)}% confidence` : 'Confidence N/A'}
+                  <span className="badge badge-teal" style={{ fontSize: 13, padding: '5px 13px' }}>
+                    {latest.confidence != null
+                      ? `${(latest.confidence * 100).toFixed(1)}% model score`
+                      : 'Evidence-gated result'}
                   </span>
                 </div>
               </div>

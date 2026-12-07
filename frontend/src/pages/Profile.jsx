@@ -39,6 +39,15 @@ export default function Profile() {
   const [success, setSuccess] = useState(null)
   const [error, setError] = useState(null)
 
+  // MediMind 9.4 - stored health context (reused by assessments)
+  const [healthContext, setHealthContext] = useState(null)
+  const [healthForm, setHealthForm] = useState({
+    allergies: '', existing_conditions: '', current_medications: '',
+  })
+  const [healthSaving, setHealthSaving] = useState(false)
+  const [healthMessage, setHealthMessage] = useState(null)
+  const [healthError, setHealthError] = useState(null)
+
   // Always load fresh profile data from the API (the context user may be
   // stale after edits from another session or before any edits were made).
   useEffect(() => {
@@ -53,6 +62,17 @@ export default function Profile() {
       })
       .catch(() => null)
     profileAPI.summary().then((s) => { if (active) setSummary(s) }).catch(() => setSummary(null))
+    profileAPI.healthContext()
+      .then((context) => {
+        if (!active) return
+        setHealthContext(context)
+        setHealthForm({
+          allergies: (context.context?.allergies || []).join(', '),
+          existing_conditions: (context.context?.existing_conditions || []).join(', '),
+          current_medications: (context.context?.current_medications || []).join(', '),
+        })
+      })
+      .catch(() => null)
     return () => { active = false }
   }, [setUser])
 
@@ -76,6 +96,32 @@ export default function Profile() {
       setError(getErrorMessage(err))
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleHealthContextSave = async (event) => {
+    event.preventDefault()
+    setHealthSaving(true)
+    setHealthMessage(null)
+    setHealthError(null)
+    const splitList = (value) => String(value || '')
+      .split(/[,\n]/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+    try {
+      const updated = await profileAPI.updateHealthContext({
+        allergies: splitList(healthForm.allergies),
+        existing_conditions: splitList(healthForm.existing_conditions),
+        current_medications: splitList(healthForm.current_medications),
+      })
+      setHealthContext(updated)
+      setHealthMessage(
+        'Health context saved. Future assessments reuse these details without asking again.'
+      )
+    } catch (err) {
+      setHealthError(getErrorMessage(err))
+    } finally {
+      setHealthSaving(false)
     }
   }
 
@@ -207,6 +253,77 @@ export default function Profile() {
             </div>
           </form>
         </div>
+      </div>
+
+      {/* STORED HEALTH CONTEXT (9.4) */}
+      <div className="card mt-24">
+        <div className="section-card-head">
+          <span className="section-icon"><IconPulse size={18} /></span>
+          <div>
+            <h3>Health Context Used by Assessments</h3>
+            <p className="section-sub">
+              Saved once, reused automatically. Nothing is assumed when a field is left blank.
+            </p>
+          </div>
+        </div>
+
+        {healthContext && (
+          <p className="small muted" style={{ marginTop: 0 }}>
+            {(healthContext.reused || []).length > 0
+              ? `Reused automatically: ${healthContext.reused
+                  .map((field) => field.replaceAll('_', ' ')).join(', ')}.`
+              : 'No health context stored yet.'}
+            {(healthContext.missing || []).length > 0 &&
+              ` Still missing (never assumed): ${healthContext.missing
+                .map((field) => field.replaceAll('_', ' ')).join(', ')}.`}
+          </p>
+        )}
+
+        <form onSubmit={handleHealthContextSave} noValidate>
+          <label htmlFor="profile-allergies">Known allergies (comma-separated)</label>
+          <input
+            id="profile-allergies"
+            value={healthForm.allergies}
+            onChange={(e) => setHealthForm((f) => ({ ...f, allergies: e.target.value }))}
+            placeholder="Not provided"
+          />
+
+          <label htmlFor="profile-conditions" style={{ marginTop: 10 }}>
+            Existing medical conditions (comma-separated)
+          </label>
+          <input
+            id="profile-conditions"
+            value={healthForm.existing_conditions}
+            onChange={(e) => setHealthForm((f) => ({ ...f, existing_conditions: e.target.value }))}
+            placeholder="Not provided"
+          />
+
+          <label htmlFor="profile-medicines" style={{ marginTop: 10 }}>
+            Current medicines (comma-separated)
+          </label>
+          <input
+            id="profile-medicines"
+            value={healthForm.current_medications}
+            onChange={(e) => setHealthForm((f) => ({ ...f, current_medications: e.target.value }))}
+            placeholder="Not provided"
+          />
+
+          {healthMessage && <div className="alert alert-success mt-16">{healthMessage}</div>}
+          {healthError && <div className="alert alert-danger mt-16">{healthError}</div>}
+
+          <div className="flex-between mt-16">
+            <button className="btn btn-primary" type="submit" disabled={healthSaving}>
+              <IconCheck size={16} />
+              {healthSaving ? 'Saving…' : 'Save Health Context'}
+            </button>
+            {healthContext?.previous_assessments?.count > 0 && (
+              <span className="small muted">
+                {healthContext.previous_assessments.count} previous assessment
+                {healthContext.previous_assessments.count === 1 ? '' : 's'} on file
+              </span>
+            )}
+          </div>
+        </form>
       </div>
 
       {/* ACCOUNT SECURITY */}

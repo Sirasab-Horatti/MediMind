@@ -7,7 +7,7 @@
  */
 
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext.jsx'
 import Logo from '../components/Logo.jsx'
 import {
@@ -78,9 +78,15 @@ const FEATURES = [
 export default function Login() {
   const { login, loading, error, setError } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [localError, setLocalError] = useState(null)
+
+  // Set by the centralized session handler when a session ends, and by
+  // ProtectedRoute when an unauthenticated visitor asks for a page.
+  const sessionEnded = location.state?.reason
+  const returnTo = location.state?.from
 
   const handleSubmit = async (event) => {
     event.preventDefault()
@@ -92,9 +98,16 @@ export default function Login() {
     setError?.(null)
     try {
       const user = await login(email.trim(), password)
-      // Land each role on its own workspace
+      // Return to the page that asked for authentication, but only for a
+      // same-app path (never an absolute/protocol-relative redirect).
+      const safeReturn =
+        typeof returnTo === 'string' &&
+        returnTo.startsWith('/') &&
+        !returnTo.startsWith('//') &&
+        returnTo !== '/login'
+      // Otherwise land each role on its own workspace
       const home = user?.role === 'ADMIN' ? '/admin' : user?.role === 'DOCTOR' ? '/doctor' : '/'
-      navigate(home, { replace: true })
+      navigate(safeReturn ? returnTo : home, { replace: true })
     } catch {
       /* error surfaced through the auth context */
     }
@@ -190,6 +203,14 @@ export default function Login() {
                 Forgot password?
               </a>
             </div>
+
+            {!shownError && sessionEnded && (
+              <div className="alert alert-warning" role="status">
+                {sessionEnded === 'expired'
+                  ? 'Your session expired for your security. Please sign in again.'
+                  : 'Your session is no longer valid. Please sign in again.'}
+              </div>
+            )}
 
             {shownError && (
               <div className="alert alert-danger" role="alert">{shownError}</div>

@@ -617,15 +617,20 @@ export default function ChatAssistant() {
               </div>
               <div className="sdc-body sdc-meta" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
                 <div className="meta-row">
-                  <span className="meta-label">Prediction</span>
-                  <span className="meta-value">{assessment.predicted_condition}</span>
-                </div>
-                <div className="meta-row">
-                  <span className="meta-label">Confidence</span>
-                  <span className="meta-value" style={{ color: 'var(--teal-600)' }}>
-                    {assessment.confidence != null ? `${(assessment.confidence * 100).toFixed(1)}%` : 'N/A'}
+                  <span className="meta-label">Assessment status</span>
+                  <span className="meta-value">
+                    {(assessment.patient_assessment || assessment.assessment)?.headline || 'Needs more information'}
                   </span>
                 </div>
+                <div className="meta-row">
+                  <span className="meta-label">Possible condition</span>
+                  <span className="meta-value" style={{ color: 'var(--teal-600)' }}>
+                    {(assessment.patient_assessment || assessment.assessment)?.condition?.name || 'No condition named'}
+                  </span>
+                </div>
+                <p className="small muted" style={{ margin: '6px 0 0' }}>
+                  A condition is named only when the assessment evidence supports one.
+                </p>
               </div>
               <div className="sdc-foot">
                 <Link to="/prediction" className="btn btn-primary btn-sm">
